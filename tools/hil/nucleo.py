@@ -31,7 +31,10 @@ ID_COUNTER = 0x4000
 ID_STREAM, ID_BAUD, ID_INJECT, ID_RESET_STATS = 0x7F01, 0x7F02, 0x7F03, 0x7F04
 ID_STATS, ID_BURST, ID_PING = 0x7F05, 0x7F06, 0x7F07
 ID_SET_SEQ = 0x7F08
+ID_PARTIAL = 0x7F09
+ID_WS_TEST, ID_WS_STATS = 0x7F0A, 0x7F0B
 ID_BAUD_ACK, ID_STATS_REPLY, ID_PING_REPLY = 0x7F82, 0x7F85, 0x7F87
+ID_WS_ACK, ID_WS_STATS_REPLY = 0x7F8A, 0x7F8B
 LEGACY_STREAMING = 0x1005     # [0] = on, [1] = off
 CYCLE_BYTES = {True: 68, False: 52}   # bytes per cycle with / without the 0x4000 frame
 
@@ -63,6 +66,19 @@ def inject_cmd(noise_every: int = 0, corrupt_every: int = 0) -> bytes:
 
 def burst_cmd(cycles: int) -> bytes:
     return command(ID_BURST, struct.pack("<I", cycles))
+
+
+def partial_cmd(cycles: int, chunk_bytes: int, gap_ms: int, flags: int = 0) -> bytes:
+    return command(ID_PARTIAL, struct.pack("<HBBB", cycles, chunk_bytes, gap_ms, flags))
+
+
+def ws_test_cmd(cycles: int, fault_flags: int = 1, start_delay_ms: int = 600) -> bytes:
+    return command(ID_WS_TEST, struct.pack("<HBH", cycles, fault_flags, start_delay_ms))
+
+
+def parse_ws_stats(payload: bytes) -> Dict[str, int]:
+    keys = ("good_2f0", "good_2f6", "good_ext", "injected_faults", "tx_bytes")
+    return dict(zip(keys, struct.unpack("<5I", payload), strict=True))
 
 
 def parse_stats(payload: bytes) -> Dict[str, int]:
@@ -131,6 +147,13 @@ class Nucleo:
 
     def reset_stats(self) -> None:
         self.send(ID_RESET_STATS)
+
+    def ws_stats(self) -> Dict[str, int]:
+        return parse_ws_stats(self.request(ID_WS_STATS, b"", ID_WS_STATS_REPLY))
+
+    def start_ws_test(self, cycles: int, fault_flags: int = 1, start_delay_ms: int = 600) -> None:
+        ack = self.request(ID_WS_TEST, struct.pack("<HBH", cycles, fault_flags, start_delay_ms), ID_WS_ACK)
+        assert struct.unpack("<H", ack)[0] == cycles
 
     def set_baud(self, baud: int) -> None:
         ack = self.request(ID_BAUD, struct.pack("<I", baud), ID_BAUD_ACK)

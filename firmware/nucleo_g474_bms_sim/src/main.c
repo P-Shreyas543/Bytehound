@@ -27,6 +27,17 @@
  *      0x7F06 BURST        u32 cycles: send that many cycles (with 0x4000) back to back
  *      0x7F07 PING         -> 0x7F87: firmware version text
  *      0x7F08 SET_SEQ      u32 next 0x4000 sequence number (wraparound tests)
+ *      0x7F09 PARTIAL_TEST u16 cycles, u8 chunk_bytes, u8 gap_ms [, u8 flags]
+ *                          Send cycles fragmented into chunk_bytes pieces with
+ *                          gap_ms hardware pause between fragments (bit0: keep
+ *                          noise/corrupt injection; bit1: rotate chunk 1..N).
+ *      0x7F0A WS_TEST      u16 cycles, u8 fault_flags, u16 start_delay_ms
+ *                          Ack 0x7F8A, wait start_delay_ms, then emit real
+ *                          Waveshare 20-byte CAN frames (0x2F0, 0x2F6 w/ AA 55
+ *                          payload, extended 0x18FF50E5 seq) + P1/P3 fault
+ *                          patterns if fault_flags bit0 set.
+ *      0x7F0B WS_STATS     -> 0x7F8B: 5 x u32 (good_2f0, good_2f6, good_ext,
+ *                          injected_faults, ws_tx_bytes).
  *    Replies (0x7F8x) are not counted in the telemetry statistics.
  *
  * Frame format (as the app config): AA 55 | id LE16 | len u8 | payload |
@@ -36,7 +47,7 @@
 #include <string.h>
 #include "regs.h"
 
-#define FW_VERSION  "bh-sim-g474 1.1.0"
+#define FW_VERSION  "bh-sim-g474 1.2.0"
 #define HSI_HZ      16000000UL
 #define SYSCLK_HZ   150000000UL
 
@@ -168,13 +179,45 @@ static void lpuart_init(uint32_t baud)
 
 static int g_counting = 1;   /* 0 while sending control replies */
 
+/* Optional byte-level fragmentation for 0x7F09 PARTIAL_TEST. */
+static uint8_t  g_frag_chunk;
+static uint8_t  g_frag_gap_ms;
+static uint8_t  g_frag_vary;
+static uint8_t  g_frag_pos;
+static uint8_t  g_frag_limit;
+
+static void process_rx(void);
+
+static void delay_ms_rx(uint32_t ms)
+{
+    uint32_t t0 = millis();
+    while ((uint32_t)(millis() - t0) < ms) {
+        process_rx();
+    }
+}
+
 static void tx_byte(uint8_t b)
 {
     while (!(LPUART1_ISR & USART_ISR_TXE)) {
     }
     LPUART1_TDR = b;
-    if (g_counting)
+    if (g_counting) {
         st.tx_bytes++;
+        if (g_frag_chunk) {
+            g_frag_pos++;
+            if (g_frag_pos >= g_frag_limit) {
+                g_frag_pos = 0;
+                if (g_frag_vary) {
+                    g_frag_limit = (uint8_t)((g_frag_limit % g_frag_chunk) + 1U);
+                }
+                while (!(LPUART1_ISR & USART_ISR_TC)) {
+                }
+                if (g_frag_gap_ms) {
+                    delay_ms_rx(g_frag_gap_ms);
+                }
+            }
+        }
+    }
 }
 
 /* ===================================================================== */
@@ -363,6 +406,156 @@ static int      hil_with_counter;
 static uint32_t hil_stream_t0, hil_stream_sent;
 static uint32_t hil_burst_left;
 
+/* 0x7F09 PARTIAL_TEST state */
+static uint16_t hil_partial_left;
+static uint8_t  hil_partial_chunk, hil_partial_gap_ms, hil_partial_vary;
+
+/* 0x7F0A WAVESHARE_TEST state */
+static uint16_t ws_cycles_pending;
+static uint8_t  ws_fault_flags;
+static uint32_t ws_start_at_ms;
+static struct {
+    uint32_t good_2f0;
+    uint32_t good_2f6;
+    uint32_t good_ext;
+    uint32_t injected_faults;
+    uint32_t tx_bytes;
+} ws_st;
+
+static void ws_tx_raw(const uint8_t *buf, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        while (!(LPUART1_ISR & USART_ISR_TXE)) {
+        }
+        LPUART1_TDR = buf[i];
+        ws_st.tx_bytes++;
+    }
+}
+
+static void ws_send_frame(uint32_t can_id, int is_ext, const uint8_t *data, uint8_t dlc)
+{
+    uint8_t f[20];
+    memset(f, 0, sizeof f);
+    f[0] = 0xAA;
+    f[1] = 0x55;
+    f[2] = 0x01;
+    f[3] = is_ext ? 0x02U : 0x01U;
+    f[4] = 0x01;
+    put_u32(f + 5, can_id);
+    f[9] = dlc;
+    for (uint8_t i = 0; i < dlc && i < 8U; i++) {
+        f[10U + i] = data[i];
+    }
+    f[18] = 0x00;
+    uint32_t sum = 1U;
+    for (int i = 0; i < 19; i++) {
+        sum += f[i];
+    }
+    f[19] = (uint8_t)(sum & 0xFFU);
+    ws_tx_raw(f, 20U);
+}
+
+static void run_waveshare_test(uint16_t cycles, uint8_t fault_flags)
+{
+    /* Exact corrupted packets observed in P3/P1 real lab logs: */
+    static const uint8_t p3_drop0_19b[19] = {
+        0xAA, 0x55, 0x01, 0x01, 0x01, 0xF0, 0x02, 0x00, 0x00, 0x08,
+        0x8F, 0xBC, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x4C,
+    };
+    static const uint8_t p1_drop0_19b[19] = {
+        0xAA, 0x55, 0x01, 0x01, 0x01, 0xF0, 0x02, 0x00, 0x00, 0x08,
+        0x25, 0xD4, 0x00, 0xD0, 0x5E, 0x00, 0x00, 0x00, 0x24,
+    };
+    /* Truncated 0x2F5 (12 B) that collides to checksum 0x00 when followed by 0x2F6: */
+    static const uint8_t p3_trunc_2f5[12] = {
+        0xAA, 0x55, 0x01, 0x01, 0x01, 0xF5, 0x02, 0x00, 0x00, 0x08, 0x02, 0x02,
+    };
+    static const uint8_t ws_2f6_aa55[8] = {
+        0xAA, 0x55, 0x31, 0x01, 0x2F, 0x01, 0x31, 0x01,
+    };
+    static const uint8_t ws_2f6_norm[8] = {
+        0x31, 0x01, 0x2F, 0x01, 0x31, 0x01, 0x33, 0x01,
+    };
+
+    memset(&ws_st, 0, sizeof ws_st);
+    for (uint32_t c = 0; c < cycles; c++) {
+        /* 1. Valid 0x2F0 Pack Voltage (52000..52500 mV) + Current (+1000 mA) */
+        uint8_t p2f0[8];
+        put_u32(p2f0, 52000U + (c % 500U));
+        put_u32(p2f0 + 4, 1000U);
+        ws_send_frame(0x2F0U, 0, p2f0, 8U);
+        ws_st.good_2f0++;
+
+        /* 2. Valid 0x2F6 containing AA 55 inside payload */
+        ws_send_frame(0x2F6U, 0, ws_2f6_aa55, 8U);
+        ws_st.good_2f6++;
+
+        /* 3. Valid extended 29-bit frame 0x18FF50E5 with rolling u32 seq */
+        uint8_t pext[8];
+        put_u32(pext, c);
+        put_u32(pext + 4, millis());
+        ws_send_frame(0x18FF50E5UL, 1, pext, 8U);
+        ws_st.good_ext++;
+
+        /* Inject the exact P1/P3 failure patterns every 5th cycle when requested */
+        if ((fault_flags & 1U) && ((c % 5U) == 2U)) {
+            /* a) P3 19-byte dropped-0x00 slip (followed immediately by next AA 55) */
+            ws_tx_raw(p3_drop0_19b, sizeof p3_drop0_19b);
+            ws_st.injected_faults++;
+
+            /* b) P1 19-byte dropped-0x00 slip */
+            ws_tx_raw(p1_drop0_19b, sizeof p1_drop0_19b);
+            ws_st.injected_faults++;
+
+            /* c) Truncated 0x2F5 + valid 0x2F6 checksum collision -> 0x2F6 MUST recover */
+            ws_tx_raw(p3_trunc_2f5, sizeof p3_trunc_2f5);
+            ws_st.injected_faults++;
+            ws_send_frame(0x2F6U, 0, ws_2f6_norm, 8U);
+            ws_st.good_2f6++;
+
+            /* d) Invalid DLC (9) with valid checksum */
+            uint8_t bad_dlc[20];
+            memset(bad_dlc, 0, sizeof bad_dlc);
+            bad_dlc[0] = 0xAA; bad_dlc[1] = 0x55; bad_dlc[2] = 0x01;
+            bad_dlc[3] = 0x01; bad_dlc[4] = 0x01;
+            put_u32(bad_dlc + 5, 0x2F0U);
+            bad_dlc[9] = 9U;
+            uint32_t s1 = 1U;
+            for (int i = 0; i < 19; i++) s1 += bad_dlc[i];
+            bad_dlc[19] = (uint8_t)(s1 & 0xFFU);
+            ws_tx_raw(bad_dlc, 20U);
+            ws_st.injected_faults++;
+
+            /* e) Standard frame with out-of-range CAN ID 0x080002F2 & valid checksum */
+            uint8_t bad_id[20];
+            memset(bad_id, 0, sizeof bad_id);
+            bad_id[0] = 0xAA; bad_id[1] = 0x55; bad_id[2] = 0x01;
+            bad_id[3] = 0x01; bad_id[4] = 0x01;
+            put_u32(bad_id + 5, 0x080002F2UL);
+            bad_id[9] = 8U;
+            uint32_t s2 = 1U;
+            for (int i = 0; i < 19; i++) s2 += bad_id[i];
+            bad_id[19] = (uint8_t)(s2 & 0xFFU);
+            ws_tx_raw(bad_id, 20U);
+            ws_st.injected_faults++;
+        }
+        process_rx();
+    }
+    while (!(LPUART1_ISR & USART_ISR_TC)) {
+    }
+}
+
+static void send_ws_stats(void)
+{
+    uint8_t p[5 * 4];
+    put_u32(p + 0,  ws_st.good_2f0);
+    put_u32(p + 4,  ws_st.good_2f6);
+    put_u32(p + 8,  ws_st.good_ext);
+    put_u32(p + 12, ws_st.injected_faults);
+    put_u32(p + 16, ws_st.tx_bytes);
+    send_control(0x7F8B, p, sizeof p);
+}
+
 static void emit_cycle(void)
 {
     emit_1000();
@@ -431,6 +624,11 @@ static void on_command(uint16_t id, const uint8_t *p, uint8_t len)
         hil_with_counter = (len >= 3) ? (p[2] & 1U) : 1;
         hil_stream_t0 = millis();
         hil_stream_sent = 0;
+        if (hil_rate == 0) {
+            hil_burst_left = 0;
+            hil_partial_left = 0;
+            ws_cycles_pending = 0;
+        }
         return;
     }
     if (id == 0x7F02 && len == 4) {
@@ -461,6 +659,26 @@ static void on_command(uint16_t id, const uint8_t *p, uint8_t len)
         return;
     }
     if (id == 0x7F08 && len == 4) { hil_seq = get_u32(p); return; }
+    if (id == 0x7F09 && len >= 4) {
+        hil_partial_left = (uint16_t)(p[0] | (p[1] << 8));
+        hil_partial_chunk = p[2] ? p[2] : 1U;
+        hil_partial_gap_ms = p[3];
+        hil_partial_vary = (len >= 5) ? ((p[4] & 2U) != 0U) : 0U;
+        hil_with_counter = 1;
+        return;
+    }
+    if (id == 0x7F0A && len >= 5) {
+        uint16_t cycles = (uint16_t)(p[0] | (p[1] << 8));
+        uint8_t fflags = p[2];
+        uint16_t delay_ms = (uint16_t)(p[3] | (p[4] << 8));
+        uint8_t ack[2] = { p[0], p[1] };
+        send_control(0x7F8A, ack, 2);
+        ws_cycles_pending = cycles;
+        ws_fault_flags = fflags;
+        ws_start_at_ms = millis() + delay_ms;
+        return;
+    }
+    if (id == 0x7F0B) { send_ws_stats(); return; }
 }
 
 /* AA 55 | id LE | len | payload | crc LE | EE  (validated, then dispatched) */
@@ -543,6 +761,28 @@ int main(void)
             emit_cycle();
             hil_burst_left--;
             process_rx();
+        }
+        /* HIL partial-frame test: fragment outgoing bytes with hardware gaps. */
+        if (hil_partial_left) {
+            g_frag_chunk = hil_partial_chunk;
+            g_frag_gap_ms = hil_partial_gap_ms;
+            g_frag_vary = hil_partial_vary;
+            g_frag_pos = 0;
+            g_frag_limit = g_frag_vary ? 1U : g_frag_chunk;
+            while (hil_partial_left) {
+                emit_cycle();
+                hil_partial_left--;
+                process_rx();
+            }
+            g_frag_chunk = 0;
+            g_frag_gap_ms = 0;
+            g_frag_vary = 0;
+        }
+        /* HIL Waveshare 20-byte CAN test (starts after host switches parser). */
+        if (ws_cycles_pending && (int32_t)(millis() - ws_start_at_ms) >= 0) {
+            uint16_t n = ws_cycles_pending;
+            ws_cycles_pending = 0;
+            run_waveshare_test(n, ws_fault_flags);
         }
 
         uint32_t blink = (hil_rate || streaming_on) ? 100U : 500U;

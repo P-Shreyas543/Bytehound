@@ -78,6 +78,9 @@ line). Send `0x1005 [00]` or Reset Faults to turn it on.
 | 0x7F06 BURST | `u32 cycles` | that many cycles (with 0x4000) back to back at full line rate |
 | 0x7F07 PING | — | reply 0x7F87: firmware version string |
 | 0x7F08 SET_SEQ | `u32 seq` | next 0x4000 sequence number (wraparound tests) |
+| 0x7F09 PARTIAL_TEST | `u16 cycles, u8 chunk_bytes, u8 gap_ms [, u8 flags]` | send cycles fragmented into `chunk_bytes` pieces with `gap_ms` hardware pause between fragments (`flags` bit 1 rotates chunk size 1..N) |
+| 0x7F0A WS_TEST | `u16 cycles, u8 fault_flags, u16 start_delay_ms` | ack 0x7F8A, wait `start_delay_ms`, emit real 20-byte Waveshare CAN frames (0x2F0, 0x2F6 w/ `AA 55` payload, extended 0x18FF50E5) + P1/P3 fault patterns (`fault_flags` bit 0) |
+| 0x7F0B WS_STATS | — | reply 0x7F8B: 5 × `u32` (good_2f0, good_2f6, good_ext, injected_faults, ws_tx_bytes) |
 
 GET_STATS fields, in order: frames sent for 0x1000, 0x2000, 0x3000 and 0x4000
 (good CRC only), frames sent corrupted, noise bytes injected, total bytes sent;

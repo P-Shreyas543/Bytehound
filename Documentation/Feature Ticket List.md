@@ -42,12 +42,8 @@ This document lists future development tasks for Bytehound. Each ticket represen
 
 ---
 
-## TKT-005: Extended Modbus RTU Function Codes Support
-* **Priority**: Medium
-* **Target Components**: 
-  * `app/protocol/packet_parser.py`
-  * `app/protocol/packet_builder.py`
-  * `app/decoder/config_loader.py`
+## TKT-005: Extended Modbus RTU Function Codes Support *(Removed / Out of Scope)*
+* **Status**: Closed — Modbus RTU transport support was removed in v1.2.5; Bytehound focuses on framed serial, SLIP/HDLC/COBS, Waveshare CAN, and TCP/UDP protocols.
 
 ---
 

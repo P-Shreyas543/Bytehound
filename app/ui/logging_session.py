@@ -193,6 +193,11 @@ class LoggingSessionMixin:
         self._log_started_perf = time.perf_counter()
         polling_active = hasattr(self, "_polling_action") and self._polling_action.isChecked()
         settings = self._session_settings_from_qsettings()
+        def _worker_integrity():
+            worker = getattr(self, "_serial", None)
+            fn = getattr(worker, "integrity_snapshot", None) if worker is not None else None
+            return fn() if fn is not None else None
+
         session = SessionLog(
             folder,
             self._config,
@@ -202,6 +207,7 @@ class LoggingSessionMixin:
             app_version=self._version_info.get("version", "") if hasattr(self, "_version_info") else "",
             polling_mode=polling_active,
             raw_capture=_WorkerRawCapture(self),
+            integrity_provider=_worker_integrity,
             on_warning=self._session_relay().wrap(lambda msg: self._log_activity(f"[WARN] {msg}")),
             on_error=self._session_relay().wrap(self._on_logger_error),
         )

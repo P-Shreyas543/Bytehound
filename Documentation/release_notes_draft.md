@@ -1,7 +1,36 @@
-# Bytehound 1.2.5 — release notes
+# Bytehound 1.2.6 — release notes
 
-Changes since **v1.2.3** (2026-08-28), branch `production-hardening`.
-(1.2.4 was built for a soak test and never published.)
+Changes since **v1.2.5** (2026-10-23), branch `production-hardening`.
+
+---
+
+## What's new in v1.2.6
+
+### Protocol & parser reliability
+- **Waveshare 20-byte CAN strict framing:** Removed the unsafe 19-byte dropped-byte heuristic and enforced strict 20-byte Waveshare header/ID/DLC/reserved/checksum validation with clean `AA 55` resync. Prevents UART overruns from shifting payload bytes into bogus spikes (e.g. multi-kilovolt false readings) and logs best-effort CAN/frame IDs in `seg_NNNN_rejected.csv`.
+- **Modbus cleanup:** Removed leftover `_await_modbus_response` dead code and stale Modbus RTU documentation references.
+
+### Logging, integrity & GUI responsiveness
+- **Exact segment integrity counters:** Sampled directly from the active serial worker at segment open, rotation, and stop, and reset cleanly across auto-reconnects (eliminates negative byte-delta artifacts after worker replacement).
+- **Non-blocking 60 s session heartbeat:** Moved disk-space check and periodic manifest heartbeat outside the segment lock with non-blocking atomic replace (`sync=False`, while segment open/close/stop/recovery remain `sync=True`), eliminating a ~250 ms GUI-thread `os.fsync()` stall verified on live hardware.
+- **Rate-limited driver-error logging:** Serial driver error notices update the status-bar warning badge immediately while rate-limiting Activity Log / `log.txt` messages to at most 1 per 10 s (`+N since last notice`), preventing log flooding on noisy links.
+- **Cleaner CSV & workbook output:** Tightened CSV float formatting from `.15g` to `.12g` (removes CalcGroup diff noise like `0.399999999999999`) and explicitly closed openpyxl write-only sheet generators.
+
+### Security & Analysis Suite
+- **Safe AST math evaluator:** Replaced `eval()` in Analysis Suite math channels with `compile_math_expression` (closes Bandit B307 while keeping full arithmetic and math-function support).
+
+### Hardware-in-the-loop (HIL) & User Manual
+- **STM32G474RE NUCLEO simulator v1.2.0:** Added `PARTIAL_TEST`, `WS_TEST`, and `WS_STATS` commands plus `partial_frames` and `waveshare_20byte_hil` HIL tests.
+- **User Manual (`app/resources/index.html`):** Added dedicated **Merging Sessions** documentation (interactive `Tools → Merge Session…`, automatic merge on stop, workbook layout/edge cases, and `tools/merge_session.py` CLI), updated Logging Settings, Waveshare 20-byte framing, data integrity, and verified KPIs/limits.
+
+### Verified for v1.2.6
+- Full pytest suite (1,001 tests, 0 unraisable warnings), `ruff check` (0 errors), `bandit -r app -ll` (0 High), `pip-audit` (0 vulnerabilities), and `tools/check_doc_anchors.py` (0 dead anchors).
+- Live STM32G474RE NUCLEO (`COM8`) HIL run (18/19 PASS; `reader_pause` measured real `usbser.sys` + ST-LINK V3 ~16 KB buffer with 100% F12 gap detection) and GUI latency probe at 3,250 fps (baseline p99 3.14 / 4.75 ms, 0 ticks > 50 ms).
+- Frozen `Bytehound.exe` smoke tests (`--selftest-finish`, `--selftest-capture`, `--selftest-merge`, `--validate`, clean GUI exit, forced-kill cleanup).
+
+---
+
+## Previous release: Bytehound 1.2.5 (changes since v1.2.3)
 
 ---
 
@@ -147,29 +176,21 @@ file, compare `Get-FileHash Bytehound_Setup_1.2.5.exe` (PowerShell) with
 ## Short notes (for `version.json` → shown by the in-app updater)
 
 ```
-Long-duration logging, data-integrity checks, experiment configuration sheets.
+Production hardening, Waveshare CAN framing reliability, non-blocking session heartbeats, and updated manual.
 
-- Recordings are now sessions split into hourly files; logging survives unplugs and reconnects
-- Tools > Merge Session, and automatic merge when logging stops (event, fixed-step or both)
-- New Derived sheet: Power, Ah, Wh computed live and logged
-- Logging sheet: a configuration sets how its experiment is recorded
-- Expected frame rate per frame: warns once when a frame stops or slows down
-- Optional fixed-step log and lossless raw capture; crash-safe recording; log.txt in every session
-- Log CSVs open cleanly in Excel (units such as degC, no float noise)
-- Every received byte accounted for; optional sequence counters detect lost frames
-- Import preview, restore previous configuration, configuration fingerprint in every log
-- Live plot shows gaps as gaps and states as steps, marks stopped signals; Analysis Suite loads with progress
-- Verified: 65 h on a real BMS, 4.23 M frames, zero errors
+- Waveshare 20-byte CAN parser: strict 20-byte frame validation and clean AA 55 resync prevent UART overruns from corrupting decoded values; rejected.csv records best-effort frame/CAN IDs
+- Session integrity & GUI responsiveness: exact per-segment integrity counters, clean reset across auto-reconnects, and non-blocking 60 s heartbeats (eliminated ~250 ms GUI-thread fsync stalls)
+- Activity Log & log.txt: serial driver error notices rate-limited (1 per 10 s with +N count) while updating the status-bar warning badge immediately
+- Analysis Suite: math channels now use a safe AST evaluator; CSV floats formatted to 12 significant digits; openpyxl generators closed cleanly
+- STM32G474RE NUCLEO HIL firmware v1.2.0 with partial-frame and Waveshare 20-byte hardware tests
+- User Manual updated with full Merge Session documentation (interactive, auto-merge on stop, and CLI)
 ```
 
 ---
 
 ## Before publishing
 
-1. `python build.py --release` from a committed tree (done for 1.2.5).
+1. `python build.py --release` from a committed tree (updates `sha256` in `version.json` and builds the installer).
 2. Owner hands-on check of the installer on this PC or another one.
-3. Push, merge `production-hardening` → `master`, tag `v1.2.5`, upload
+3. Push, merge `production-hardening` → `master`, tag `v1.2.6`, upload
    installer + zip + `version.json`.
-4. Soak status: the 65 h soak ran the 1.2.4 build; the 1.2.5 changes
-   (configuration sheets, merge at stop, frame rate) passed the full test
-   suite and a short real-device run, not a soak.

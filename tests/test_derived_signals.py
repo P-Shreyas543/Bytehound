@@ -182,3 +182,40 @@ def test_event_and_fixed_step_logs_carry_the_derived_columns(cfg, tmp_path):
             assert values == sorted(values) and values[-1] == pytest.approx(2.0 * 29.5 / 3600, rel=0.05)
         else:
             assert values[-1] == pytest.approx(100.0, rel=1e-3)
+
+
+def test_math_channel_safe_evaluator_compatibility_and_sandbox():
+    """Analysis Suite math channels run on the safe AST evaluator (no eval()),
+    preserving np.<ufunc>, diff/integral, constants and np.where while blocking
+    every code-execution / attribute-traversal payload."""
+    import numpy as np
+    from app.decoder.expressions import ExpressionError
+    from app.ui.log_io import eval_math_expression
+
+    x = np.array([0.0, 1.0, 2.0, 3.0])
+    data = {
+        "V": np.array([50.0, 50.0, 50.0, 50.0]),
+        "I": np.array([-2.0, 0.0, 2.0, 4.0]),
+    }
+    assert np.allclose(eval_math_expression("[V] * [I]", data, x), [-100.0, 0.0, 100.0, 200.0])
+    assert np.allclose(eval_math_expression("np.abs([I])", data, x), [2.0, 0.0, 2.0, 4.0])
+    assert np.allclose(eval_math_expression("np.where([I] > 0, [I], 0)", data, x), [0.0, 0.0, 2.0, 4.0])
+    assert np.allclose(eval_math_expression("diff([I])", data, x), [2.0, 2.0, 2.0, 2.0])
+    assert np.allclose(eval_math_expression("integral([I])", data, x), [0.0, -1.0, 0.0, 3.0])
+    assert np.allclose(eval_math_expression("np.sin(np.pi / 2) + [I] * 0", data, x), [1.0, 1.0, 1.0, 1.0])
+
+    # Every sandbox escape / arbitrary code execution attempt must be rejected:
+    for payload in (
+        "().__class__.__bases__[0].__subclasses__()",
+        "__import__('os').system('echo pwn')",
+        "np.__builtins__",
+        "np.load('secret.npy')",
+        "np.fromfile('secret.bin')",
+        "open('secret.txt')",
+        "data['V']",
+        "[V].__class__",
+        "lambda: 1",
+    ):
+        with pytest.raises(ExpressionError):
+            eval_math_expression(payload, data, x)
+

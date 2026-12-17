@@ -409,12 +409,11 @@ def eval_math_expression(expr: str, data, x: np.ndarray) -> np.ndarray:
         integrand = np.where(np.isfinite(y_avg) & np.isfinite(dt), y_avg * dt, 0.0)
         return np.insert(np.cumsum(integrand), 0, 0.0)
 
-    py_expr = re.sub(r'\[(.*?)\]', r'data["\1"]', expr)
-    return eval(  # noqa: S307 - restricted namespace, user's own expressions
-        py_expr,
-        {
-            "__builtins__": None,
-            "np": np,
+    from ..decoder.expressions import compile_math_expression
+
+    compiled = compile_math_expression(
+        expr,
+        extra_funcs={
             "diff": diff_func,
             "deriv": diff_func,
             "derivative": diff_func,
@@ -422,8 +421,8 @@ def eval_math_expression(expr: str, data, x: np.ndarray) -> np.ndarray:
             "int": integral_func,
             "cumsum": integral_func,
         },
-        {"data": data},
     )
+    return compiled.evaluate(data)
 
 
 # ═══════════════════════════════════════════════════════════════════════

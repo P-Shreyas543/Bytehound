@@ -92,14 +92,20 @@ def test_rebuild_matches_live_decoded_log(tmp_path):
     srv.listen(1)
     port = srv.getsockname()[1]
 
+    sent_done = threading.Event()
+
     def device() -> None:
         conn, _ = srv.accept()
-        # Split frames across sends so the parser sees partial frames too.
+        # Split frames across sends so the parser sees partial frames too,
+        # without sleeping on every 37-byte chunk (Windows rounds 0.5 ms up to
+        # ~15.6 ms, which pushed this test past its deadline under CPU load).
         blob = b"".join(frames[i % len(frames)] for i in range(600))
-        for i in range(0, len(blob), 37):
+        for idx, i in enumerate(range(0, len(blob), 37)):
             conn.sendall(blob[i:i + 37])
-            time.sleep(0.0005)
-        time.sleep(0.3)
+            if idx % 64 == 63:
+                time.sleep(0.001)
+        sent_done.set()
+        time.sleep(0.2)
         conn.close()
 
     t = threading.Thread(target=device, daemon=True)

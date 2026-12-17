@@ -246,3 +246,99 @@ def test_waveshare_can_variable_length_alias():
     assert built == b"\xAA\xC4\xF0\x02\x7B\xBA\x90\x01\x55"
 
 
+def test_waveshare_fixed_rejects_dropped_zero_19_byte_packet_and_recovers():
+    """Real P3 / P1 lab bug: a 20-byte frame that drops a 0x00 byte on the UART
+    still satisfies the 8-bit sum over 19 bytes. Accepting it shifted payload
+    bytes and produced 67,157 V / 3,489,715 V Pack_Voltage readings."""
+    import dataclasses
+    fixed_protocol = dataclasses.replace(
+        make_waveshare_protocol(),
+        parser_type="waveshare_can_20_bytes",
+        waveshare_fixed_20_bytes=True,
+    )
+    # Exact corrupted 19-byte packets captured in P3 seg 1 and P1 seg 4:
+    p3_bad = bytes.fromhex("AA 55 01 01 01 F0 02 00 00 08 8F BC 00 04 00 00 00 00 4C")
+    p1_bad = bytes.fromhex("AA 55 01 01 01 F0 02 00 00 08 25 D4 00 D0 5E 00 00 00 24")
+    valid_next = build_packet(fixed_protocol, 0x2F1, b"\xC2\x0C\xC7\x0C\xCF\x0C\xD1\x0C")
+
+    parser = create_parser(fixed_protocol)
+    parser.feed(p3_bad + p1_bad + valid_next)
+    pkts = parser.extract_all()
+
+    ok = [p for p in pkts if p.ok]
+    bad = [p for p in pkts if not p.ok]
+    assert len(ok) == 1
+    assert ok[0].frame_id == 0x2F1
+    assert ok[0].payload == b"\xC2\x0C\xC7\x0C\xCF\x0C\xD1\x0C"
+    assert len(bad) == 2
+    assert all("framing slip" in (p.error or "") for p in bad)
+    assert all(p.frame_id == 0x2F0 for p in bad)
+    st = parser.stats
+    assert st.bytes_in == st.frame_bytes_ok + st.frame_bytes_rejected + st.discarded_bytes + st.overflow_bytes + parser.buffered_bytes
+
+
+def test_waveshare_fixed_rejects_truncated_merged_checksum_collision_and_saves_next():
+    """Real P3 lab bug: a truncated 0x2F5 frame merged with the next 0x2F6 header
+    collided with the 8-bit sum (0x00) at byte 19. Checking the reserved byte
+    (byte 18 == 0x00) rejects it and resyncs to byte 12 so 0x2F6 is not lost."""
+    import dataclasses
+    fixed_protocol = dataclasses.replace(
+        make_waveshare_protocol(),
+        parser_type="waveshare_can_20_bytes",
+        waveshare_fixed_20_bytes=True,
+    )
+    truncated_2f5 = bytes.fromhex("AA 55 01 01 01 F5 02 00 00 08 02 02")
+    valid_2f6 = build_packet(fixed_protocol, 0x2F6, b"\x31\x01\x2F\x01\x31\x01\x33\x01")
+    # Confirm the exact collision condition that fooled the old parser:
+    merged20 = (truncated_2f5 + valid_2f6)[:20]
+    assert ((sum(merged20[:19]) + 1) & 0xFF) == merged20[19]
+
+    parser = create_parser(fixed_protocol)
+    parser.feed(truncated_2f5 + valid_2f6)
+    pkts = parser.extract_all()
+
+    bad = [p for p in pkts if not p.ok]
+    ok = [p for p in pkts if p.ok]
+    assert len(bad) == 1
+    assert "reserved byte" in (bad[0].error or "")
+    assert bad[0].frame_id == 0x2F5
+    assert len(ok) == 1
+    assert ok[0].frame_id == 0x2F6
+    assert ok[0].payload == b"\x31\x01\x2F\x01\x31\x01\x33\x01"
+    st = parser.stats
+    assert st.bytes_in == st.frame_bytes_ok + st.frame_bytes_rejected + st.discarded_bytes + st.overflow_bytes + parser.buffered_bytes
+
+
+def test_waveshare_fixed_rejects_structural_violations_and_accepts_aa55_in_payload():
+    import dataclasses
+    fixed_protocol = dataclasses.replace(
+        make_waveshare_protocol(),
+        parser_type="waveshare_can_20_bytes",
+        waveshare_fixed_20_bytes=True,
+    )
+    # 1. Valid packet whose payload contains AA 55 must still be accepted cleanly.
+    with_aa55 = build_packet(fixed_protocol, 0x2F0, b"\xAA\x55\x12\x34\x56\x78\x9A\xBC")
+    parser = create_parser(fixed_protocol)
+    parser.feed(with_aa55)
+    pkts = parser.extract_all()
+    assert len(pkts) == 1 and pkts[0].ok and pkts[0].payload == b"\xAA\x55\x12\x34\x56\x78\x9A\xBC"
+
+    # 2. Bad DLC (9) with valid checksum must be rejected.
+    bad_dlc = bytearray(build_packet(fixed_protocol, 0x2F0, b"\x01\x02\x03\x04\x05\x06\x07\x08"))
+    bad_dlc[9] = 9
+    bad_dlc[19] = (sum(bad_dlc[:19]) + 1) & 0xFF
+    # 3. Standard frame with ID > 0x7FF and valid checksum must be rejected.
+    bad_id = bytearray(build_packet(fixed_protocol, 0x2F0, b"\x01\x02"))
+    bad_id[5:9] = (0x080002F2).to_bytes(4, "little")
+    bad_id[19] = (sum(bad_id[:19]) + 1) & 0xFF
+
+    for frame, substr in ((bytes(bad_dlc), "DLC"), (bytes(bad_id), "standard ID")):
+        p = create_parser(fixed_protocol)
+        p.feed(frame + with_aa55)
+        out = p.extract_all()
+        assert any(not x.ok and substr in (x.error or "") for x in out)
+        ok = [x for x in out if x.ok]
+        assert len(ok) == 1 and ok[0].frame_id == 0x2F0
+
+
+

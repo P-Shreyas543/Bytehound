@@ -1195,6 +1195,8 @@ class MainWindow(
             self._serial.integrity_updated.connect(self._on_integrity_updated)
             self._integrity = {}
             self._integrity_baseline = None
+            self._driver_error_last_warn = 0.0
+            self._driver_error_warned_total = 0
             self._serial.error_occurred.connect(self._on_serial_error)
             self._serial.warning_occurred.connect(self._on_serial_warning)
             self._serial.tx_recorded.connect(self._on_tx_recorded)
@@ -1429,13 +1431,22 @@ class MainWindow(
         new_driver = self._driver_error_total(snap) - self._driver_error_total(prev)
         if new_driver > 0:
             # The serial driver / UART lost or mangled bytes before they
-            # reached us (Plane.md F7): always worth flagging.
+            # reached us (Plane.md F7): flag on the status badge immediately,
+            # and rate-limit Activity Log / log.txt lines to avoid multi-MB
+            # spam on noisy 2 Mbaud USB-UART links.
             errs = {k: v for k, v in (snap.get("driver_errors") or {}).items() if v}
+            total_now = self._driver_error_total(snap)
+            since_last = total_now - getattr(self, "_driver_error_warned_total", 0)
+            delta_txt = f" (+{since_last} since last notice)" if getattr(self, "_driver_error_warned_total", 0) else ""
             msg = (
-                f"Serial driver reported errors: {errs}. Bytes were lost or corrupted before "
+                f"Serial driver reported errors: {errs}{delta_txt}. Bytes were lost or corrupted before "
                 f"reaching Bytehound — check baud rate, cable and USB power settings."
             )
-            self._log_activity(f"[WARN] {msg}")
+            now = time.monotonic()
+            if now - getattr(self, "_driver_error_last_warn", 0.0) >= 10.0:
+                self._driver_error_last_warn = now
+                self._driver_error_warned_total = total_now
+                self._log_activity(f"[WARN] {msg}")
             if getattr(self, "_warning_badge", None) is not None:
                 self._warning_badge.setVisible(True)
                 self._warning_badge.setToolTip(msg)

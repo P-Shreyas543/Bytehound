@@ -1,17 +1,17 @@
 {
-    "version": "1.2.5",
-    "document_version": "1.2.5",
+    "version": "1.2.6",
+    "document_version": "1.2.6",
     "Developer": "Shreyas P",
     "developer_github": "https://github.com/P-Shreyas543",
     "publisher": "DECIBELS LAB PRIVATE LIMITED",
     "publisher_webpage": "https://lms.decibelslab.com/",
-    "build_date": "2026-10-23",
+    "build_date": "2026-12-17",
     "license": "MIT",
     "license_url": "https://bytehound.shreyasp182002.workers.dev/LICENSE",
     "homepage": "https://bytehound.shreyasp182002.workers.dev/",
     "issue_url": "https://bytehound.shreyasp182002.workers.dev/report_issue",
     "manifest_url": "https://bytehound.shreyasp182002.workers.dev/version.json",
-    "installer_url": "https://bytehound.shreyasp182002.workers.dev/Bytehound_Setup_1.2.5.exe",
-    "release_notes": "v1.2.5 Release - Long-duration logging, data-integrity checks, experiment configuration sheets.\n\nChanges:\n  - Recordings are now sessions split into hourly files; logging survives unplugs and reconnects\n  - Tools > Merge Session, and automatic merge when logging stops (event, fixed-step or both)\n  - New Derived sheet: Power, Ah, Wh computed live and logged\n  - Logging sheet: a configuration sets how its experiment is recorded\n  - Expected frame rate per frame: warns once when a frame stops or slows down\n  - Optional fixed-step log and lossless raw capture; crash-safe recording; log.txt in every session\n  - Log CSVs open cleanly in Excel (units such as degC, no float noise)\n  - Every received byte accounted for; optional sequence counters detect lost frames\n  - Import preview, restore previous configuration, configuration fingerprint in every log\n  - Live plot shows gaps as gaps and states as steps, marks stopped signals; Analysis Suite loads with progress\n  - Report Issue: the configuration is sent only if you tick it; reports are public, user name hidden\n  - Verified: 65 h on a real BMS, 4.23 M frames, zero errors\n\nIf Windows shows 'Windows protected your PC': More info > Run anyway (the installer is not code-signed yet).",
-    "sha256": "cba7524c8fa628a55397ab1e9e917ac79b696786b18cbd08627d0142519eb5f4"
+    "installer_url": "https://bytehound.shreyasp182002.workers.dev/Bytehound_Setup_1.2.6.exe",
+    "release_notes": "v1.2.6 Release - Production hardening, Waveshare CAN framing reliability, non-blocking session heartbeats, and updated manual.\n\nChanges:\n  - Waveshare 20-byte CAN parser: strict 20-byte frame validation and clean AA 55 resync prevent UART overruns from corrupting decoded values; rejected.csv records best-effort frame/CAN IDs\n  - Session integrity & GUI responsiveness: exact per-segment integrity counters sampled at open/rotation/stop, clean reset across auto-reconnects, and non-blocking 60 s heartbeats (eliminated ~250 ms GUI-thread fsync stalls)\n  - Activity Log & log.txt: serial driver error notices are rate-limited (1 per 10 s with +N count) while updating the status-bar warning badge immediately\n  - Analysis Suite: math channels now use a safe AST evaluator (no eval()); CSV floats formatted to 12 significant digits to eliminate binary noise; openpyxl write-only generators closed cleanly\n  - Removed leftover Modbus RTU code/doc references\n  - STM32G474RE NUCLEO HIL firmware upgraded to v1.2.0 with partial-frame and Waveshare 20-byte hardware tests\n  - User Manual updated with full Merge Session documentation (interactive, auto-merge on stop, and CLI) and current KPIs/limits\n\nIf Windows shows 'Windows protected your PC': More info > Run anyway (the installer is not code-signed yet).",
+    "sha256": ""
 }

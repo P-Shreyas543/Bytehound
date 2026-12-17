@@ -757,6 +757,210 @@ def _session(name: str, args, config, cfg_dir: Path, baud: int, seconds: float, 
     return r
 
 
+def t_partial_frames(args, config) -> Result:
+    """Real wire-level partial-frame reassembly: firmware splits every outgoing
+    frame across 3-byte and rotating 1..7-byte fragments with hardware ms gaps
+    (splitting AA|55 header, ID, length, payload, CRC, and EE footer), both
+    clean and with simultaneous noise + CRC corruption."""
+    r = Result("partial_frames")
+    for baud, cycles, chunk, gap_ms, flags, noise, corrupt, label in (
+        (115200, 40, 3, 2, 0x00, 0, 0, "115200 clean 3B/2ms"),
+        (921600, 80, 7, 1, 0x02, 7, 11, "921600 rotating 1..7B/1ms + noise/corrupt"),
+    ):
+        prepare_board(args.port, baud)
+        link = AppLink(args.port, baud, config).open()
+        try:
+            if noise or corrupt:
+                link.send(hw.inject_cmd(noise, corrupt))
+            link.send(hw.partial_cmd(cycles, chunk, gap_ms, flags))
+            # Wait until all expected frames (good + corrupted) have arrived
+            expected_total = cycles * 4
+            pump(
+                20.0,
+                lambda _link=link, _exp=expected_total: (sum(_link.good.values()) + _link.rejected) >= _exp,
+            )
+            pump(0.3)
+            st = link.board_stats()
+            snap = link.close()
+        finally:
+            restore_board(args.port)
+        got_tot = sum(link.good.values())
+        sent_tot = sum(st[STAT_KEY[fid]] for fid in TELEMETRY)
+        r.check(got_tot == sent_tot, f"[{label}] good frames app {got_tot} == board {sent_tot}")
+        r.check(link.rejected == st["corrupted"],
+                f"[{label}] rejected {link.rejected} == corrupted {st['corrupted']}")
+        r.check(snap["discarded_bytes"] == st["noise_bytes"],
+                f"[{label}] discarded {snap['discarded_bytes']} == noise {st['noise_bytes']}")
+        total_b = link.good_bytes + link.rejected_bytes + snap["discarded_bytes"]
+        r.check(total_b == st["tx_bytes"], f"[{label}] bytes accounted {total_b} == board {st['tx_bytes']}")
+        check_seq(r, link.seq, st["frames_4000"], allow_missing=st["corrupted"])
+        check_app_sequence(r, link, snap)
+        drv = snap.get("driver_errors") or {}
+        r.check(not any(drv.values()), f"[{label}] no driver errors {drv}")
+        r.data[label] = {"board": st, "app_good": dict(link.good), "app_rejected": link.rejected}
+    return r
+
+
+def t_waveshare_20byte(args, config) -> Result:
+    """Real hardware Waveshare 20-byte CAN test: firmware emits valid standard
+    (0x2F0, 0x2F6 with AA 55 inside payload) + extended 29-bit (0x18FF50E5)
+    frames PLUS the exact P1/P3 real-world corruption patterns (19-byte
+    dropped-0x00 slips, truncated 0x2F5 + 0x2F6 checksum collision, bad DLC,
+    out-of-range std ID) at 921,600 and 2,000,000 baud."""
+    from app.decoder.types import FrameConfig, FrameDefinition, ProtocolConfig, SignalSpec
+    from app.serial_logging.session import SessionLog, SessionSettings, read_manifest
+
+    r = Result("waveshare_20byte_hil")
+    ws_proto = ProtocolConfig(
+        profile_name="Waveshare HIL 20B",
+        header=b"\xAA\x55",
+        frame_id_size=4,
+        frame_id_byte_order="little",
+        length_size=1,
+        length_meaning="payload_only",
+        crc_type="none",
+        crc_size=0,
+        crc_byte_order="little",
+        crc_coverage="header_to_payload",
+        footer=b"",
+        escape_mode="none",
+        enabled=True,
+        parser_type="waveshare_can_20_bytes",
+        waveshare_fixed_20_bytes=True,
+    )
+    f2f0 = FrameDefinition(frame_id=0x2F0, frame_name="Pack", payload_length=8, enabled=True, description="", direction="rx")
+    f2f6 = FrameDefinition(frame_id=0x2F6, frame_name="TempAA55", payload_length=8, enabled=True, description="", direction="rx")
+    fext = FrameDefinition(frame_id=0x18FF50E5, frame_name="ExtSeq", payload_length=8, enabled=True, description="", direction="rx")
+    s_pv = SignalSpec(
+        frame_id=0x2F0, frame_name="Pack", signal_name="Pack_Voltage", start_byte=0, byte_length=4,
+        endianness="little", data_type="uint32", scale=0.001, offset=0.0, unit="V", group="Pack",
+        index=1, source_name="Pack_Voltage", enabled=True, description="Pack voltage", read_write="R",
+        min_value=0.0, max_value=100.0,
+    )
+    s_pi = SignalSpec(
+        frame_id=0x2F0, frame_name="Pack", signal_name="Pack_Current", start_byte=4, byte_length=4,
+        endianness="little", data_type="int32", scale=0.001, offset=0.0, unit="A", group="Pack",
+        index=2, source_name="Pack_Current", enabled=True, description="Pack current", read_write="R",
+        min_value=-500.0, max_value=500.0,
+    )
+    s_seq = SignalSpec(
+        frame_id=0x18FF50E5, frame_name="ExtSeq", signal_name="WS_Seq", start_byte=0, byte_length=4,
+        endianness="little", data_type="uint32", scale=1.0, offset=0.0, unit="", group="HIL",
+        index=1, source_name="WS_Seq", enabled=True, description="Seq", read_write="R",
+        min_value=0.0, max_value=4294967295.0,
+    )
+    ws_cfg = FrameConfig(
+        protocol=ws_proto,
+        frames={0x2F0: f2f0, 0x2F6: f2f6, 0x18FF50E5: fext},
+        signals_by_frame={0x2F0: [s_pv, s_pi], 0x2F6: [], 0x18FF50E5: [s_seq]},
+        frame_names={0x2F0: "Pack", 0x2F6: "TempAA55", 0x18FF50E5: "ExtSeq"},
+        bitfields={}, enums={}, calc_groups=[], tx_commands={}, serial_defaults=None,
+        polling_schedules=[],
+    )
+
+    cycles = 200
+    for baud in (921600, 2_000_000):
+        # 1. Arm Waveshare burst with 700 ms start delay, then release COM port
+        with hw.open_any_baud(args.port) as n:
+            if baud != 115200:
+                n.set_baud(baud)
+            n.reset_stats()
+            n.start_ws_test(cycles=cycles, fault_flags=1, start_delay_ms=700)
+
+        # 2. Receive on real PollingWorker + SessionLog with Waveshare 20B parser
+        good = {0x2F0: 0, 0x2F6: 0, 0x18FF50E5: 0}
+        pv_vals: List[float] = []
+        aa55_payload_ok = 0
+        ext_seq: List[int] = []
+        rej_ids: List[int] = []
+
+        folder = Path(tempfile.mkdtemp(prefix=f"bh_hil_ws_{baud}_")) / "session"
+        worker = PollingWorker(
+            SerialSettings(port=args.port, baud_rate=baud),
+            ws_proto, [], decode_config=ws_cfg,
+        )
+
+        class _RawHook:
+            def __init__(self, w):
+                self._w = w
+
+            def start(self, p, m):
+                self._w.start_raw_capture(p, m)
+
+            def stop(self):
+                return self._w.stop_raw_capture()
+
+            def rotate(self, p, m):
+                return self._w.rotate_raw_capture(p, m)
+
+        session = SessionLog(
+            folder, ws_cfg, SessionSettings(segment_seconds=3600),
+            raw_capture=_RawHook(worker), integrity_provider=worker.integrity_snapshot,
+        )
+        session.start()
+        worker.set_session_sink(session)
+
+        def on_batch(
+            items, _good=good, _pv=pv_vals, _ext=ext_seq, _rej=rej_ids
+        ) -> None:
+            nonlocal aa55_payload_ok
+            for p, dec, _t in items:
+                if not p.ok:
+                    _rej.append(p.frame_id)
+                    continue
+                if p.frame_id in _good:
+                    _good[p.frame_id] += 1
+                if p.frame_id == 0x2F0 and dec is not None:
+                    for sig in dec.signals:
+                        if sig.signal_name == "Pack_Voltage":
+                            _pv.append(float(sig.scaled_value))
+                elif p.frame_id == 0x2F6 and p.payload[:2] == b"\xAA\x55":
+                    aa55_payload_ok += 1
+                elif p.frame_id == 0x18FF50E5 and len(p.payload) >= 4:
+                    _ext.append(struct.unpack_from("<I", p.payload)[0])
+
+        worker.packets_received.connect(on_batch)
+        worker.open()
+        expected_good = cycles * 3 + (cycles // 5)  # +1 recovered 0x2F6 per fault cycle
+        expected_faults = (cycles // 5) * 5
+        pump(
+            6.0,
+            lambda _g=good, _eg=expected_good, _r=rej_ids, _ef=expected_faults: (
+                sum(_g.values()) >= _eg and len(_r) >= _ef
+            ),
+        )
+        pump(0.3)
+        worker.set_session_sink(None)
+        snap = worker.integrity_snapshot()
+        session.stop()
+        worker.close()
+        r.check(session.await_finished(60), f"[{baud}] Waveshare session finished")
+
+        # 3. Query board's exact Waveshare TX counters
+        with hw.open_any_baud(args.port) as n:
+            ws_st = n.ws_stats()
+
+        r.check(good[0x2F0] == ws_st["good_2f0"], f"[{baud}] 0x2F0 app {good[0x2F0]} == board {ws_st['good_2f0']}")
+        r.check(good[0x2F6] == ws_st["good_2f6"], f"[{baud}] 0x2F6 app {good[0x2F6]} == board {ws_st['good_2f6']} (incl. collision recoveries)")
+        r.check(aa55_payload_ok == cycles, f"[{baud}] 0x2F6 with AA 55 payload accepted: {aa55_payload_ok} == {cycles}")
+        r.check(good[0x18FF50E5] == ws_st["good_ext"], f"[{baud}] extended 29-bit app {good[0x18FF50E5]} == board {ws_st['good_ext']}")
+        r.check(ext_seq == list(range(cycles)), f"[{baud}] extended sequence contiguous 0..{cycles - 1}")
+        r.check(len(rej_ids) == ws_st["injected_faults"],
+                f"[{baud}] rejected faults app {len(rej_ids)} == board {ws_st['injected_faults']}")
+        r.check(bool(pv_vals) and min(pv_vals) >= 52.0 and max(pv_vals) <= 52.5,
+                f"[{baud}] Pack_Voltage clean [{min(pv_vals):.3f}, {max(pv_vals):.3f}] V (0 corrupted spikes)")
+        r.check(snap["parser_bytes_in"] == ws_st["tx_bytes"],
+                f"[{baud}] parser bytes {snap['parser_bytes_in']} == board TX {ws_st['tx_bytes']}")
+        r.check(snap["overflow_bytes"] == 0 and not any((snap.get("driver_errors") or {}).values()),
+                f"[{baud}] zero overflow & zero driver errors")
+        seg = read_manifest(folder)["segments"][0]
+        r.check(seg["status"] == "closed" and seg["rejected_frames"] == seg["integrity"]["frames_rejected"] == ws_st["injected_faults"],
+                f"[{baud}] session.json exact match: rejected_frames={seg['rejected_frames']} == integrity={seg['integrity'].get('frames_rejected')}")
+        r.data[str(baud)] = {"board": ws_st, "app_good": dict(good), "app_rejected": len(rej_ids),
+                             "pv_min": min(pv_vals) if pv_vals else None, "pv_max": max(pv_vals) if pv_vals else None}
+    return r
+
+
 def t_gui(args, config, cfg_dir: Path) -> Result:
     """The real MainWindow on the board: connect, stream at 921600 baud,
     log a session (event + fixed-step, rotating), stop, then open it in the
@@ -953,6 +1157,8 @@ def main() -> int:
         "inject_noise_corrupt": lambda: _stream("inject_noise_corrupt", args, config, 921600, S, 0.6,
                                                 noise=7, corrupt=13),
         "burst": lambda: t_burst(args, config),
+        "partial_frames": lambda: t_partial_frames(args, config),
+        "waveshare_20byte_hil": lambda: t_waveshare_20byte(args, config),
         "polling_sequential": lambda: _polling("polling_sequential", args, config, False),
         "polling_pipelined": lambda: _polling("polling_pipelined", args, config, True),
         "watchdog": lambda: t_watchdog(args, config),

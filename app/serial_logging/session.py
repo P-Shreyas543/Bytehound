@@ -101,14 +101,22 @@ def iso_local(wall: float) -> str:
     return datetime.fromtimestamp(wall).astimezone().isoformat(timespec="milliseconds")
 
 
-def write_manifest(folder: Path, data: Dict[str, Any]) -> None:
-    """Atomically replace ``session.json`` (temp file + rename)."""
+def write_manifest(folder: Path, data: Dict[str, Any], *, sync: bool = True) -> None:
+    """Atomically replace ``session.json`` (temp file + rename).
+
+    ``sync=True`` (default: segment open/close, stop, recovery) calls
+    ``os.fsync`` so the manifest survives a sudden power loss. Periodic
+    heartbeats pass ``sync=False`` (still atomic via ``os.replace``) so a
+    slow Windows NTFS/Defender/OneDrive disk flush cannot stall the GUI
+    thread for hundreds of milliseconds.
+    """
     target = folder / MANIFEST_NAME
     tmp = folder / (MANIFEST_NAME + ".partial")
     with tmp.open("w", encoding="utf-8") as fp:
         json.dump(data, fp, indent=2, default=str)
         fp.flush()
-        os.fsync(fp.fileno())
+        if sync:
+            os.fsync(fp.fileno())
     os.replace(tmp, target)
 
 
@@ -409,6 +417,7 @@ class _Segment:
         self.sequence: Optional[CsvSegmentWriter] = None
         self.sequence_events = 0
         self.integrity_start: Dict[str, Any] = {}
+        self.integrity_start_known: bool = False
 
 
 class SessionLog:
@@ -433,6 +442,7 @@ class SessionLog:
         app_version: str = "",
         polling_mode: bool = False,
         raw_capture: Optional[RawCaptureHooks] = None,
+        integrity_provider: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
         on_warning: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         clock: Callable[[], float] = time.time,
@@ -451,6 +461,7 @@ class SessionLog:
         self._app_version = app_version
         self.polling_mode = polling_mode
         self._raw = raw_capture or _RawHooksNone()
+        self._integrity_provider = integrity_provider
         self._warn = on_warning or (lambda msg: _LOG.warning(msg))
         self._error = on_error or (lambda msg: _LOG.error(msg))
         self._clock = clock
@@ -619,16 +630,35 @@ class SessionLog:
         ])
         seg.rejected_count += 1
 
-    def set_integrity(self, snapshot: Dict[str, Any]) -> None:
+    @staticmethod
+    def _flatten_integrity(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         flat = dict(snapshot)
         # Driver error flags arrive as a nested dict; flatten them so the
         # per-segment counters in session.json include them.
         for name, count in (flat.pop("driver_errors", None) or {}).items():
             flat[f"driver_{name}"] = count
+        return flat
+
+    def _refresh_integrity_locked(self) -> None:
+        """Pull a fresh snapshot from the active capture worker when available,
+        so per-segment boundaries never lag behind the periodic UI timer."""
+        provider = self._integrity_provider
+        if provider is None:
+            return
+        try:
+            snap = provider()
+        except Exception:
+            return
+        if snap:
+            self._integrity = self._flatten_integrity(snap)
+
+    def set_integrity(self, snapshot: Dict[str, Any]) -> None:
+        flat = self._flatten_integrity(snapshot)
         with self._seg_lock:
             self._integrity = flat
-            if self._segment is not None and not self._segment.integrity_start:
+            if self._segment is not None and not self._segment.integrity_start_known:
                 self._segment.integrity_start = dict(flat)
+                self._segment.integrity_start_known = True
 
     def set_polling_mode(self, enabled: bool) -> None:
         with self._seg_lock:
@@ -640,9 +670,19 @@ class SessionLog:
         """Housekeeping, ~1 Hz: quiet-period fixed-step rows, rotation, disk
         guard, heartbeat."""
         with self._seg_lock:
-            self._tick()
+            self._tick_segment()
+        # Disk check and heartbeat do not touch the open segment or sampler:
+        # run them outside _seg_lock so slow disk I/O never stalls log_frame()
+        # on the capture worker thread.
+        self._check_disk()
+        wall = self._clock()
+        if wall - self._last_heartbeat >= _HEARTBEAT_INTERVAL_S:
+            self._last_heartbeat = wall
+            with self._lock:
+                self._manifest["last_alive_utc"] = iso_utc(wall)
+                self._save_locked(sync=False)
 
-    def _tick(self) -> None:
+    def _tick_segment(self) -> None:
         seg = self._segment
         now_perf = self._perf()
         if seg is not None:
@@ -658,13 +698,6 @@ class SessionLog:
             raw_error, raw_started = self._rotate_raw(seg.index + 1)
             self._close_segment("rotation", raw_error=raw_error)
             self._open_segment(seg.index + 1, raw_started=raw_started)
-        self._check_disk()
-        wall = self._clock()
-        if wall - self._last_heartbeat >= _HEARTBEAT_INTERVAL_S:
-            self._last_heartbeat = wall
-            with self._lock:
-                self._manifest["last_alive_utc"] = iso_utc(wall)
-                self._save_locked()
 
     # -- connection gaps (F11) ------------------------------------------
 
@@ -676,6 +709,10 @@ class SessionLog:
     def _connection_lost(self, reason: str) -> None:
         if self._segment is not None:
             self._close_segment(f"connection lost: {reason}")
+        # The next worker created on reconnect starts its cumulative counters
+        # at zero; drop the old worker's snapshot so the next segment cannot
+        # subtract an old baseline and record negative deltas.
+        self._integrity = {}
         with self._lock:
             self._gap_start = self._clock()
             self._manifest["gaps"].append({"start_utc": iso_utc(self._gap_start), "end_utc": None, "reason": reason})
@@ -686,11 +723,12 @@ class SessionLog:
             self._connection_restored()
 
     def _connection_restored(self) -> None:
+        self._integrity = {}
         with self._lock:
             self._end_gap_locked(self._clock())
             self._save_locked()
             next_index = len(self._manifest["segments"]) + 1
-        self._open_segment(next_index)
+        self._open_segment(next_index, zero_based_integrity=True)
 
     def _end_gap_locked(self, wall: float) -> None:
         if self._gap_start is not None and self._manifest["gaps"]:
@@ -775,13 +813,17 @@ class SessionLog:
             self._warn(f"Raw capture not rotated to segment {next_index}: {exc}")
             return self._raw.stop(), False
 
-    def _open_segment(self, index: int, *, raw_started: bool = False) -> None:
+    def _open_segment(
+        self, index: int, *, raw_started: bool = False, zero_based_integrity: bool = False
+    ) -> None:
         """Open segment ``index``. A failure (folder not writable, disk
         full, file locked) is recorded in session.json before it is
         raised: no segment is open afterwards and nothing more can be
         written, and the folder must say why the recording stopped."""
         try:
-            self._open_segment_files(index, raw_started=raw_started)
+            self._open_segment_files(
+                index, raw_started=raw_started, zero_based_integrity=zero_based_integrity
+            )
         except Exception as exc:
             _LOG.exception("Could not open segment %d", index)
             try:
@@ -790,7 +832,9 @@ class SessionLog:
                 _LOG.exception("Could not record the failure in session.json")
             raise
 
-    def _open_segment_files(self, index: int, *, raw_started: bool = False) -> None:
+    def _open_segment_files(
+        self, index: int, *, raw_started: bool = False, zero_based_integrity: bool = False
+    ) -> None:
         seg = _Segment(index, self._clock(), self._perf())
         meta = self._segment_meta(index, seg.wall0)
         files: Dict[str, str] = {}
@@ -824,7 +868,13 @@ class SessionLog:
                     files["raw"] = raw_path.name
             except Exception as exc:
                 self._warn(f"Raw capture not started for segment {index}: {exc}")
-        seg.integrity_start = dict(self._integrity)
+        self._refresh_integrity_locked()
+        if self._integrity:
+            seg.integrity_start = dict(self._integrity)
+            seg.integrity_start_known = True
+        elif zero_based_integrity:
+            seg.integrity_start = {}
+            seg.integrity_start_known = True
         self._segment = seg
         with self._lock:
             self._manifest["segments"].append({
@@ -859,13 +909,20 @@ class SessionLog:
             seg.rejected.close()
         if seg.sequence is not None:
             seg.sequence.close()
+        self._refresh_integrity_locked()
         # Counters become per-segment deltas; gauges (a level or a running
-        # maximum, not a count) are recorded as their value at close.
-        integrity = {
-            k: v if k in _INTEGRITY_GAUGES else v - seg.integrity_start.get(k, 0)
-            for k, v in self._integrity.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
+        # maximum, not a count) are recorded as their value at close. If a
+        # worker was replaced and counters restarted from zero, clamp to the
+        # current value rather than recording a negative delta.
+        integrity: Dict[str, Any] = {}
+        for k, v in self._integrity.items():
+            if not isinstance(v, (int, float)) or isinstance(v, bool):
+                continue
+            if k in _INTEGRITY_GAUGES:
+                integrity[k] = v
+            else:
+                delta = v - seg.integrity_start.get(k, 0)
+                integrity[k] = v if delta < 0 else delta
         ended = self._clock()
         with self._lock:
             entry = self._manifest["segments"][-1]
@@ -1025,9 +1082,9 @@ class SessionLog:
             self._manifest["events"].append({"utc": iso_utc(self._clock()), "text": text})
             self._save_locked()
 
-    def _save_locked(self) -> None:
+    def _save_locked(self, *, sync: bool = True) -> None:
         try:
-            write_manifest(self.folder, self._manifest)
+            write_manifest(self.folder, self._manifest, sync=sync)
         except OSError as exc:
             _LOG.error("Could not write %s: %s", self.folder / MANIFEST_NAME, exc)
 
