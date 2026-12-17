@@ -51,44 +51,6 @@ def mock_temp_log_recovery():
         yield
 
 
-@pytest.fixture(autouse=True)
-def delete_leaked_windows():
-    """Delete top-level widgets a test created and left behind.
-
-    Tests close their MainWindow but never delete it, and MainWindow has no
-    WA_DeleteOnClose, so each test leaked a full window (plots, timers,
-    docks). Widgets that existed before the test (module or session fixtures)
-    are left alone. Any modal confirmation box raised during closeEvent is
-    answered No so cleanup never hangs.
-    """
-    import shiboken6
-    from PySide6.QtCore import QCoreApplication, QEvent
-    from PySide6.QtWidgets import QApplication, QMessageBox
-
-    def address(w):
-        return shiboken6.getCppPointer(w)[0]
-
-    app = QApplication.instance()
-    before = set(map(address, app.topLevelWidgets())) if app else set()
-    yield
-    app = QApplication.instance()
-    if app is None:
-        return
-    import pyqtgraph as pg
-
-    no_btn = QMessageBox.StandardButton.No
-    with patch.object(QMessageBox, "question", return_value=no_btn), \
-            patch.object(QMessageBox, "warning", return_value=no_btn), \
-            patch.object(QMessageBox, "exec", return_value=no_btn):
-        for w in app.topLevelWidgets():
-            if shiboken6.isValid(w) and address(w) not in before:
-                w.close()
-                for view in w.findChildren(pg.GraphicsView):
-                    view.close()
-                w.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
 # ---------------------------------------------------------------------------
 # Settings isolation: tests must never read or write the user's real
 # Bytehound settings (Windows registry), and two test runs must not race on
