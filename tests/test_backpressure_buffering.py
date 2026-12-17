@@ -114,6 +114,9 @@ class TestCursorCompactedBuffering:
             frame = bytearray(20)
             frame[0] = 0xAA
             frame[1] = 0x55
+            frame[2] = 0x01  # CAN data packet
+            frame[3] = 0x01  # standard frame
+            frame[4] = 0x01  # data frame
             frame[5] = i & 0xFF
             frame[6] = (i >> 8) & 0xFF
             frame[9] = 4  # DLC = 4

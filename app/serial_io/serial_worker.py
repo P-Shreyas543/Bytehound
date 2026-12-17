@@ -530,9 +530,7 @@ class PollingWorker(QThread):
         # _pipeline_depth poll requests without waiting for each response,
         # then matches replies by frame_id as they arrive. Cuts cycle time
         # on devices with slow turnaround (the wait time becomes parallel
-        # rather than serial). Disabled by default; protocols that can't
-        # tag responses (Modbus RTU) silently force it off — see
-        # set_pipelining().
+        # rather than serial). Disabled by default; see set_pipelining().
         self._pipelining_enabled: bool = False
         self._pipeline_depth: int = 2
         # Minimum spacing between pipelined TXs. ``None`` means "use the
@@ -866,9 +864,6 @@ class PollingWorker(QThread):
         (``POLL_PIPELINE_TX_GAP_FLOOR_MS``). Pass ``None`` to use the
         default. Tune it up if the device drops frames at the default
         spacing, down for higher throughput on hardware that can take it.
-
-        Modbus RTU is silently forced off — its responses don't carry a
-        register-address tag we can use to demux out-of-order replies.
         """
         depth = max(1, min(int(depth), 16))
         if depth <= 1:
@@ -1686,18 +1681,14 @@ class PollingWorker(QThread):
                 sched["_failed_reported"] = True
             sched["enabled"] = False
 
-    def _await_modbus_response(self, req: bytes, target_id: Optional[int], timeout_ms: int = 100) -> None:
-        self._await_response(timeout_ms, target_id)
-
     @staticmethod
     def _is_response_match(p: ParsedPacket, target_id: Optional[int]) -> bool:
         """Predicate: is ``p`` the response to a poll for ``target_id``?
 
         - ``target_id is None`` → any *valid* packet wins. Used by the
           priority-TX path where the caller hand-built the request and we
-          don't know which slave (if any) was addressed.
-        - ``target_id is set``  → require ``frame_id == target_id`` (modbus
-          frames are patched to satisfy this before we get here).
+          don't know which target (if any) was addressed.
+        - ``target_id is set``  → require ``frame_id == target_id``.
         - Bad-CRC frames never satisfy a response wait.
         """
         if not p.ok:

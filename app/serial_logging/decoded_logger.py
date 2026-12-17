@@ -786,11 +786,13 @@ CSV_ENCODING = "utf-8-sig"
 
 
 def csv_cell(value: Any) -> Any:
-    """A value as written to a log CSV. Floats get 15 significant digits:
-    raw × scale in binary floating point gives 25.900000000000002 for 25.9;
-    the 16th-17th digit is that noise, far below any sensor's resolution."""
+    """A value as written to a log CSV. Floats get 12 significant digits:
+    raw × scale gives 25.900000000000002 for 25.9, and group-diff subtraction
+    (e.g. 51.5 - 51.1 = 0.3999999999999986, 3.285 - 3.266 = 0.0190000000000001)
+    loses 2–3 digits to cancellation; 12 significant digits removes that noise
+    while preserving full precision for every 32-bit sensor and counter value."""
     if isinstance(value, float) and not isinstance(value, bool) and math.isfinite(value):
-        return format(value, ".15g")
+        return format(value, ".12g")
     return value
 
 
@@ -866,6 +868,14 @@ def compile_csv_to_xlsx(
     except Exception as exc:  # reported to the caller, never swallowed
         return exc
     finally:
+        # Close any open write-only sheet generators before wb.close() so a
+        # failed save or cancellation does not leave openpyxl generators open
+        # until GC (which triggered PytestUnraisableExceptionWarning).
+        for ws in list(getattr(wb, "_sheets", [])):
+            try:
+                ws.close()
+            except Exception:
+                pass
         try:
             wb.close()
         except Exception:

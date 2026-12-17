@@ -842,6 +842,8 @@ def test_csvs_open_cleanly_in_excel_and_carry_no_float_noise(tmp_path, config):
     from app.serial_logging.decoded_logger import csv_cell
 
     assert csv_cell(259 * 0.1) == "25.9" and csv_cell(0.1 + 0.2) == "0.3"
+    assert csv_cell(51.5 - 51.1) == "0.4" and csv_cell(3.285 - 3.266) == "0.019"
+    assert csv_cell(3.310 - 3.279) == "0.031"
     assert csv_cell(3.717) == "3.717" and csv_cell(-0.006) == "-0.006"
     assert csv_cell(4294967295.0) == "4294967295" and csv_cell(7) == 7 and csv_cell("x") == "x"
     nan = csv_cell(float("nan"))
@@ -865,3 +867,157 @@ def test_csvs_open_cleanly_in_excel_and_carry_no_float_noise(tmp_path, config):
     plain = tmp_path / "old.csv"
     plain.write_text("time_utc,a\n2026-01-01T00:00:00+00:00,1\n", encoding="utf-8")
     assert _csv_rows(plain)[0] == ["time_utc", "a"]
+
+
+def test_integrity_counters_reset_cleanly_after_reconnect_worker_replacement(tmp_path, config):
+    """Real RVCE lab bug: on USB unplug + auto-reconnect, the new SerialWorker
+    starts cumulative counters from 0; the next segment must not subtract the
+    old worker's cumulative counts and record negative deltas."""
+    clock = Clock()
+    s, _ = _session(tmp_path, config, clock, segment_seconds=3600)
+    s.start()
+    s.set_integrity({
+        "parser_bytes_in": 1000, "frames_ok": 50, "frames_rejected": 1,
+        "driver_errors": {"hardware_overrun": 0},
+    })
+    s.set_integrity({
+        "parser_bytes_in": 29_855_866, "frames_ok": 1_488_000, "frames_rejected": 2_327,
+        "driver_errors": {"hardware_overrun": 1},
+    })
+    clock.advance(10.0)
+    s.connection_lost("USB device was disconnected")
+    clock.advance(3.0)
+    s.connection_restored()
+    # New worker starts from 0 (no snapshot yet when segment 2 opened, then emits):
+    s.set_integrity({
+        "parser_bytes_in": 60_075, "frames_ok": 3_000, "frames_rejected": 5,
+        "driver_errors": {"hardware_overrun": 0},
+    })
+    clock.advance(5.0)
+    s.stop()
+    assert s.await_finished(60)
+    segs = read_manifest(tmp_path / "sess")["segments"]
+    assert len(segs) == 2
+    assert segs[0]["integrity"]["parser_bytes_in"] == 29_855_866 - 1000
+    assert segs[1]["integrity"]["parser_bytes_in"] == 60_075
+    assert segs[1]["integrity"]["frames_ok"] == 3_000
+    assert segs[1]["integrity"]["frames_rejected"] == 5
+    assert segs[1]["integrity"]["driver_hardware_overrun"] == 0
+    assert all(v >= 0 for v in segs[1]["integrity"].values())
+
+
+def test_integrity_provider_captures_exact_counts_at_rotation_and_stop(tmp_path, config):
+    """Soak / P3 lag bug: periodic UI integrity updates lag the exact rotation
+    and stop instants. Pulling a fresh snapshot from integrity_provider keeps
+    per-segment integrity counters exact with zero boundary lag."""
+    clock = Clock()
+    live = {"parser_bytes_in": 0, "frames_ok": 0, "frames_rejected": 0, "buffered_bytes": 0}
+    s = SessionLog(
+        tmp_path / "sess_exact", config, SessionSettings(segment_seconds=60),
+        raw_capture=RawHooks(), integrity_provider=lambda: dict(live),
+        clock=lambda: clock.wall, perf=lambda: clock.perf, disk_free=lambda _: 50 * 1024 ** 3,
+    )
+    s.start()
+    # Periodic snapshot stays behind (100 B, 0 rejected), while live worker advances:
+    s.set_integrity({"parser_bytes_in": 100, "frames_ok": 5, "frames_rejected": 0, "buffered_bytes": 0})
+    live.update({"parser_bytes_in": 163, "frames_ok": 7, "frames_rejected": 1, "buffered_bytes": 4})
+    s.log_rejected(b"\xAA\x55", 0x2F0, "slip", clock.perf)
+    clock.advance(61.0)
+    s.tick()  # rotates seg 1 -> seg 2 using fresh live snapshot
+    live.update({"parser_bytes_in": 363, "frames_ok": 17, "frames_rejected": 2, "buffered_bytes": 0})
+    s.log_rejected(b"\xAA\x55", 0x2F0, "slip", clock.perf)
+    clock.advance(10.0)
+    s.stop()
+    assert s.await_finished(60)
+    segs = read_manifest(tmp_path / "sess_exact")["segments"]
+    assert len(segs) == 2
+    assert segs[0]["integrity"]["parser_bytes_in"] == 163
+    assert segs[0]["integrity"]["frames_rejected"] == segs[0]["rejected_frames"] == 1
+    assert segs[1]["integrity"]["parser_bytes_in"] == 200
+    assert segs[1]["integrity"]["frames_rejected"] == segs[1]["rejected_frames"] == 1
+
+
+def test_driver_error_warnings_are_rate_limited_but_badge_updates_immediately(monkeypatch):
+    """Real P1 lab bug: 9,727 driver-error lines spammed Activity Log / log.txt
+    in 5 hours. Warnings must be rate-limited (10 s) while the badge stays live."""
+    from app.ui.main_window import MainWindow
+
+    class DummyBadge:
+        def __init__(self):
+            self.visible = False
+            self.tooltip = ""
+
+        def setVisible(self, v):
+            self.visible = bool(v)
+
+        def setToolTip(self, t):
+            self.tooltip = t
+
+    class DummyWin:
+        _driver_error_total = staticmethod(MainWindow._driver_error_total)
+        _lost_bytes = staticmethod(MainWindow._lost_bytes)
+        _integrity_lost_bytes = MainWindow._integrity_lost_bytes
+        _on_integrity_updated = MainWindow._on_integrity_updated
+
+        def __init__(self):
+            self._integrity = {}
+            self._integrity_baseline = None
+            self._session_log = None
+            self._warning_badge = DummyBadge()
+            self._driver_error_last_warn = 0.0
+            self._driver_error_warned_total = 0
+            self.activities = []
+
+        def _log_activity(self, msg):
+            self.activities.append(msg)
+
+        def _refresh_counts_label(self):
+            pass
+
+    now = [100.0]
+    monkeypatch.setattr("app.ui.main_window.time.monotonic", lambda: now[0])
+    win = DummyWin()
+
+    # 10 error ticks over 4.5 seconds -> only 1 Activity Log warning, badge tracks latest count
+    for i in range(1, 11):
+        win._on_integrity_updated({"frames_ok": i, "driver_errors": {"hardware_overrun": i * 2}})
+        now[0] += 0.5
+    assert len(win.activities) == 1
+    assert win._warning_badge.visible is True
+    assert "20" in win._warning_badge.tooltip
+
+    # After 10 s window passes, next error emits a summary notice with +delta
+    now[0] = 111.0
+    win._on_integrity_updated({"frames_ok": 11, "driver_errors": {"hardware_overrun": 25}})
+    assert len(win.activities) == 2
+    assert "+23 since last notice" in win.activities[1]
+
+
+def test_session_heartbeat_skips_blocking_fsync_while_lifecycle_syncs(tmp_path, config, monkeypatch):
+    """Real NUCLEO HIL stall fix: periodic 60 s heartbeats must still write
+    session.json atomically without calling os.fsync() on the GUI thread, while
+    segment open/close and session stop keep sync=True for power-loss safety."""
+    import app.serial_logging.session as sess_mod
+
+    calls = []
+    real_write = sess_mod.write_manifest
+
+    def spy_write(folder, data, *, sync=True):
+        calls.append((data.get("status"), sync))
+        return real_write(folder, data, sync=sync)
+
+    monkeypatch.setattr(sess_mod, "write_manifest", spy_write)
+    clock = Clock()
+    s, _ = _session(tmp_path, config, clock, segment_seconds=3600)
+    s.start()
+    assert calls and all(sync for _, sync in calls)
+    calls.clear()
+    clock.advance(65.0)
+    s.tick()
+    assert calls == [("recording", False)]
+    calls.clear()
+    s.stop()
+    assert s.await_finished(60)
+    assert calls and all(sync for _, sync in calls)
+
+

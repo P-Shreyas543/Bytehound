@@ -18,7 +18,7 @@ Bytehound/
 │   │   └── template_io.py              # Export Blank Workbook Templates
 │   ├── protocol/
 │   │   ├── crc.py                      # CRC16 (Modbus/CCITT), CRC32 Calculations
-│   │   ├── packet_parser.py            # Sliding Window & Modbus RTU Stream Parsers
+│   │   ├── packet_parser.py            # Sliding Window & Waveshare CAN Stream Parsers
 │   │   └── packet_builder.py           # Wrapped Wire-Packet Generator
 │   ├── serial_io/
 │   │   └── serial_worker.py            # Threaded Polling and Priority TX Worker
@@ -115,7 +115,7 @@ sequenceDiagram
 ```
 
 1. **Physical Read**: `PollingWorker` reads raw data from `serial.Serial.read(in_waiting)`.
-2. **Unframing**: Bytes are passed to `ParserProtocol.feed()`. The `FramedParser` or `ModbusRtuParser` aligns the stream to packet headers, extracts the frame ID and payload, and validates the packet integrity.
+2. **Unframing**: Bytes are passed to `ParserProtocol.feed()`. The `FramedParser` or `WaveshareCanParser` aligns the stream to packet headers, extracts the frame ID and payload, and validates the packet integrity.
 3. **Main Thread Dispatch**: Valid packets are batched and emitted via the `packets_received` signal.
 4. **Decoding & Logging**: The `MainWindow` intercepts the signal:
    * It logs the raw packet direction, bytes, and arrival delta to the raw CSV log.

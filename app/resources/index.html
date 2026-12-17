@@ -670,6 +670,7 @@
                         <ul class="sub-menu">
                             <li><a href="#recording-logs">Recording Logs</a></li>
                             <li><a href="#session-folder">What a Session Folder Contains</a></li>
+                            <li><a href="#merge-session">Merging Sessions</a></li>
                             <li><a href="#data-integrity">Data Integrity &amp; Lost Frames</a></li>
                             <li><a href="#logging-settings">Logging Settings</a></li>
                             <li><a href="#analysis-suite">The Analysis Suite</a></li>
@@ -1662,8 +1663,8 @@
             </li>
             <li><strong>Logging Settings...</strong>
                 <br><em>What it does:</em> Opens the configuration dialog for internal rotating diagnostics, disk
-                writing schedules and logging sessions (segment length, event / fixed-step logs, free-space limits —
-                see <a href="#logging-settings">Logging Settings</a>).
+                writing schedules and logging sessions (segment length, event / fixed-step logs, free-space limits,
+                and automatic merge when logging stops — see <a href="#logging-settings">Logging Settings</a>).
                 <br><em>Understanding the Settings:</em>
                 <ul>
                     <li><strong>Log level (DEBUG / INFO / WARNING / ERROR):</strong> Controls how much diagnostic
@@ -1682,9 +1683,9 @@
                 <br><em>What it does:</em> Joins a recorded session's hourly segments into <strong>one
                     workbook</strong>, or <strong>one workbook per day</strong> (split at midnight, local time), for
                 analysis. Pick the session folder, choose the event or fixed-step log and the output, then
-                <strong>Merge</strong>. The merge runs in the background with a progress bar and a
+                <strong>Merge</strong>. The merge runs in a background child process with a progress bar and a
                 <strong>Cancel</strong> button; logging and the live view keep running. See
-                <a href="#session-folder">What a Session Folder Contains</a>.
+                <a href="#merge-session">Merging Sessions</a>.
             </li>
             <li><strong>Plot Settings...</strong>
                 <br><em>What it does:</em> Opens settings for the Live Plot panel.
@@ -1965,11 +1966,14 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
         <h3 id="session-folder">What a Session Folder Contains</h3>
         <pre>&lt;session&gt;/
   session.json              manifest: settings, segments, gaps, events, integrity counters
+  log.txt                   per-session application &amp; Activity Log transcript
   config/                   copy of the configuration the session started with
   config_2/                 (only after a configuration change while logging)
-  seg_0001_event.csv/.xlsx  event log: one wide row per received cycle
+  seg_0001_event.csv/.xlsx  event log: one wide row per received cycle (UTF-8 BOM, clean floats)
   seg_0001_fixed.csv/.xlsx  fixed-step log: one row per step (if enabled)
-  seg_0001_rejected.csv     frames that failed CRC / framing
+  seg_0001_event_analysis.npz  compressed multi-resolution Analysis Suite cache
+  event_summary.npz         session-wide summary cache for instant Analysis Suite loading
+  seg_0001_rejected.csv     frames that failed CRC / framing (with best-effort CAN / frame ID)
   seg_0001_sequence.csv     lost / repeated frames found by sequence counters (if configured)
   seg_0001.bhraw            lossless raw capture of every received byte
   seg_0002_…</pre>
@@ -1982,12 +1986,23 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
                 <td><code>session.json</code></td>
                 <td>The record of the whole session: when each segment started and ended, its status
                     (<code>closed</code>, <code>closed_with_errors</code>, <code>recovered</code>), row counts, file
-                    sizes and SHA-256 hashes, which configuration it used, every gap and every event (warnings,
-                    disk space, configuration changes). It is rewritten safely after every change.</td>
+                    sizes and SHA-256 hashes, exact per-segment integrity counters (sampled directly at segment open,
+                    rotation and stop, and reset cleanly across auto-reconnects), which configuration it used, every
+                    gap and every event (warnings, disk space, configuration changes). It is rewritten atomically
+                    after every change.</td>
+            </tr>
+            <tr>
+                <td><code>log.txt</code></td>
+                <td>Self-explanatory recording transcript: app version, port/baud, settings, reconnects, and every
+                    Activity Log notice for that session, so a zipped session folder is ready to share for
+                    debugging.</td>
             </tr>
             <tr>
                 <td>Event log</td>
-                <td>Everything the device sent, one row per cycle, with UTC and local timestamps.</td>
+                <td>Everything the device sent, one row per cycle, with UTC and local timestamps. CSV files use a
+                    UTF-8 BOM (<code>utf-8-sig</code>) so Excel displays units such as <code>°C</code> cleanly, and
+                    format floats to 12 significant digits to eliminate binary floating-point noise on scaled values
+                    and group differences.</td>
             </tr>
             <tr>
                 <td>Fixed-step log</td>
@@ -1995,31 +2010,152 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
                     its age. Best for comparing runs and for tools that expect regular samples.</td>
             </tr>
             <tr>
+                <td><code>*_analysis.npz</code> &amp; <code>*_summary.npz</code></td>
+                <td>Compressed multi-resolution caches built in the background as each segment closes (~13–28% of
+                    CSV size on real BMS logs), allowing the Analysis Suite to open multi-day recordings in seconds.</td>
+            </tr>
+            <tr>
                 <td><code>.bhraw</code></td>
-                <td>Every received byte with its timestamp. If a decoded log is ever incomplete, <strong>Tools →
-                        Rebuild Decoded Log…</strong> regenerates it from this file
-                    (<code>seg_NNNN_event_rebuilt.xlsx</code>; originals are never modified).</td>
+                <td>Every received byte with its timestamp. If a decoded log is ever incomplete or needs re-decoding
+                    after a parser/config update, <strong>Tools → Rebuild Decoded Log…</strong> regenerates it from
+                    this file (<code>seg_NNNN_event_rebuilt.xlsx</code>; originals are never modified).</td>
             </tr>
         </table>
-        <h4>One file for analysis: Tools → Merge Session…</h4>
-        <p>Hourly segments keep every file a manageable size while recording. For analysis, <strong>Tools → Merge
-                Session…</strong> joins them in order into one workbook, or one workbook per calendar day, with the
-            same columns and number format, and a Metadata sheet listing the time span, the segments included and any
-            recorded gaps. A session larger than one Excel sheet (1,048,576 rows) continues on <code>Data_2</code>,
-            <code>Data_3</code> …; one workbook per day keeps each file on one sheet and opens much faster. If the
-            configuration changed during the session, a new file starts at that point so different columns are never
-            mixed. The merged files are written to the session's <code>merged</code> folder (or one you choose); the
-            session itself is not changed, and a cancelled merge leaves nothing behind.</p>
-
         <p>Timestamps are anchored to a steady clock at the start of each segment, so they never jump when Windows
             adjusts the clock or daylight-saving time changes.</p>
 
+        <h3 id="merge-session">Merging Sessions (Tools → Merge Session…)</h3>
+        <p>Hourly segments keep every file a manageable size and protect long recordings while capturing. When you want
+            a single continuous file — or one workbook per calendar day — for Excel, reporting, or sharing with other
+            tools, Bytehound can merge a session's segments in order without touching the original recording.</p>
+        <div class="note">
+            <strong>Tip:</strong> You do <em>not</em> need to merge a session just to plot it in the
+            <a href="#analysis-suite">Analysis Suite</a>. Use <strong>File → Open Logging Session…</strong> in the
+            Analysis Suite to open multi-day session folders directly in seconds. Merge when you want combined
+            <code>.xlsx</code> / <code>.csv</code> files for spreadsheets or external tools.
+        </div>
+
+        <h4>Interactive merge: Tools → Merge Session…</h4>
+        <ol>
+            <li>Open <strong>Tools → Merge Session…</strong> and select a recorded session folder (the folder
+                containing <code>session.json</code>).
+                <ul>
+                    <li>If the session is still recording, stop logging first.</li>
+                    <li>If a previous session was interrupted and is still marked as recording, restart Bytehound so
+                        crash recovery closes it cleanly, then merge.</li>
+                </ul>
+            </li>
+            <li>Review the summary at the top of the <strong>Merge Session</strong> dialog: session name, UTC recording
+                span, number of segments, any recorded gaps, and any mid-session configuration changes.</li>
+            <li>Choose the merge options and click <strong>Merge</strong>:</li>
+        </ol>
+        <table>
+            <tr>
+                <th>Option</th>
+                <th>Default</th>
+                <th>What it does</th>
+            </tr>
+            <tr>
+                <td><strong>Log</strong></td>
+                <td>First available log</td>
+                <td>Selects <em>Event log (one row per received cycle)</em> or <em>Fixed-step log</em>, showing the
+                    total row count across all segments. Only logs recorded in that session appear.</td>
+            </tr>
+            <tr>
+                <td><strong>Output</strong></td>
+                <td>One workbook for the whole session</td>
+                <td>Choose <strong>One workbook for the whole session</strong>, or <strong>One workbook per day
+                        (split at midnight, local time)</strong>, which cuts at local midnight using each row's
+                    timestamp.</td>
+            </tr>
+            <tr>
+                <td><strong>Also keep the merged CSV</strong></td>
+                <td>Checked (on)</td>
+                <td>Writes a matching merged <code>.csv</code> next to each <code>.xlsx</code>. When you later open
+                    that workbook in the Analysis Suite, Bytehound detects the sibling CSV automatically and loads it
+                    about <strong>100× faster</strong> than parsing Excel.</td>
+            </tr>
+            <tr>
+                <td><strong>Save to</strong></td>
+                <td><code>&lt;session&gt;/merged</code></td>
+                <td>Destination folder for the merged files (use <strong>Browse…</strong> to pick another folder). The
+                    original session segments and <code>session.json</code> are never modified.</td>
+            </tr>
+        </table>
+        <p>The merge runs in a separate background child process so compiling large Excel workbooks never stalls the
+            live view or an active recording. A non-modal progress window displays the current phase
+            (<em>Joining segments</em>, then <em>Writing workbook N of M</em>), row progress, and a
+            <strong>Cancel</strong> button. When finished, a summary dialog lists every workbook written, its row
+            count, and an <strong>Open Folder</strong> button.</p>
+
+        <h4>Automatic merge when logging stops</h4>
+        <p>If you always want merged files ready as soon as a test finishes, enable automatic merge in either of two
+            places:</p>
+        <ul>
+            <li><strong>Per user / test bench:</strong> <a href="#logging-settings">Tools → Logging Settings</a> →
+                <strong>Merge when logging stops</strong> (<code>Off</code>, <code>One workbook</code>, or
+                <code>One workbook per day</code>), <strong>Logs to merge</strong> (<code>Event + fixed-step
+                    logs</code>, <code>Event log</code>, or <code>Fixed-step log</code>), and <strong>Keep the merged
+                    CSV</strong>.</li>
+            <li><strong>Per configuration workbook:</strong> <a href="#sheet-logging">Sheet 14 — Logging</a> using
+                <code>merge_on_stop</code> (<code>none</code> / <code>one</code> / <code>day</code>),
+                <code>merge_keep_csv</code> (<code>true</code> / <code>false</code>), and <code>merge_kind</code>
+                (<code>both</code> / <code>event</code> / <code>fixed</code>).</li>
+        </ul>
+        <p>When you stop logging, Bytehound waits for background segment finishing to complete, then runs the merge
+            automatically in the background (merging event and fixed-step logs one after the other when
+            <code>both</code> are present) into <code>&lt;session&gt;/merged</code> without popping up a blocking
+            dialog. Completion is reported in the Activity Log and with a toast notice. If an automatic merge fails
+            (for example due to low disk space), you can always retry later with <strong>Tools → Merge
+                Session…</strong>.</p>
+
+        <h4>Output naming, workbook structure &amp; edge cases</h4>
+        <ul>
+            <li><strong>Filename pattern:</strong>
+                <code>&lt;session&gt;_&lt;kind&gt;[_&lt;YYYY-MM-DD&gt;][_partN].xlsx</code> (plus a matching
+                <code>.csv</code> when kept), written to <code>&lt;session&gt;/merged</code> unless you chose another
+                folder.</li>
+            <li><strong>Workbook sheets:</strong> Compiled with the same writer as segment logs — a
+                <code>Metadata</code> sheet (session name, log kind, app version, UTC start/end, configuration source
+                and fingerprint, total rows, first/last row timestamps, included segment range, and all recorded gaps)
+                followed by <code>Data</code> (UTF-8 BOM, 12-significant-digit float formatting).</li>
+            <li><strong>Excel row limit (&gt; 1,048,575 data rows):</strong> If a single workbook exceeds Excel's
+                1,048,576-row sheet limit (1 header row + 1,048,575 data rows), Bytehound automatically continues on
+                <code>Data_2</code>, <code>Data_3</code>, …. Above 200,000 rows the dialog recommends <em>One workbook
+                    per day</em> so each file stays on one sheet and opens faster in Excel.</li>
+            <li><strong>Mid-session configuration changes:</strong> If the configuration changed while recording
+                (producing different columns), Bytehound automatically starts a new output file (<code>_part2</code>,
+                <code>_part3</code>, …) at that boundary so incompatible columns are never mixed.</li>
+            <li><strong>Safe cancel &amp; cleanup:</strong> Only one interactive merge runs at a time. If you click
+                <strong>Cancel</strong> or an error occurs (such as missing segment CSVs or disk errors), every
+                temporary and partial output file created by that merge is deleted automatically and the session folder
+                remains untouched.</li>
+        </ul>
+
+        <h4>Command-line merge (<code>tools/merge_session.py</code>)</h4>
+        <p>For headless lab PCs, CI pipelines, or batch post-processing, the same merge engine is available from the
+            command line:</p>
+        <pre>python tools/merge_session.py &lt;session_folder&gt;                      # one workbook (event log)
+python tools/merge_session.py &lt;session_folder&gt; --split day          # one workbook per local calendar day
+python tools/merge_session.py &lt;session_folder&gt; --kind fixed --csv   # fixed-step log + keep merged CSV
+python tools/merge_session.py &lt;session_folder&gt; --out D:\exports     # custom output directory</pre>
+
         <h3 id="data-integrity">Data Integrity &amp; Lost Frames</h3>
         <p>Bytehound accounts for every received byte. Bytes that cannot form a valid frame appear as
-            <strong>Discarded</strong> in the <a href="#status-bar">status bar</a>; frames with a bad CRC or footer are
-            counted as <strong>Errors</strong> and written to <code>seg_NNNN_rejected.csv</code>; serial driver
-            errors appear as <strong>Driver errors</strong>. All of these are stored per segment in
-            <code>session.json</code>.</p>
+            <strong>Discarded</strong> in the <a href="#status-bar">status bar</a>; frames with a bad CRC, framing
+            slip, structural violation, or bad footer are counted as <strong>Errors</strong> and written to
+            <code>seg_NNNN_rejected.csv</code> (with the best-effort frame/CAN ID when the header is intact); serial
+            driver errors (<code>hardware_overrun</code>, <code>framing_error</code>, etc.) appear as
+            <strong>Driver errors</strong>. All of these are stored per segment in <code>session.json</code>. Driver
+            error notices update the status-bar warning badge immediately and are rate-limited to at most once every
+            10 s in the Activity Log and <code>log.txt</code> (showing <code>+N since last notice</code>) so a noisy
+            link cannot flood the log.</p>
+        <p>For <strong>Waveshare fixed 20-byte CAN</strong> (<code>waveshare_can_20_bytes</code>), the parser
+            enforces strict 20-byte framing (packet type <code>0x01</code>, standard/extended frame type, DLC
+            <code>0..8</code>, standard ID <code>≤ 0x7FF</code> / extended ID <code>≤ 0x1FFFFFFF</code>, reserved
+            byte <code>0x00</code>, and 8-bit sum checksum) and resynchronizes to the next <code>AA 55</code> header.
+            This prevents dropped-byte UART overruns from shifting payload bytes or colliding on the 8-bit checksum
+            and producing false voltage or temperature spikes.</p>
         <p>Frames lost <em>before</em> they reach the PC — in the device, a USB-serial adapter or the network —
             leave no trace in the received bytes. If your device sends a rolling counter, declare it in the
             <a href="#sheet-sequencecounters">SequenceCounters</a> sheet: Bytehound then reports each jump as lost
@@ -2075,6 +2211,25 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
                 <td>10 GB / 2 GB</td>
                 <td>Below the first limit you get one warning; below the second, logging stops cleanly with every
                     segment closed. Data is never deleted automatically.</td>
+            </tr>
+            <tr>
+                <td>Merge when logging stops</td>
+                <td>Off</td>
+                <td>Automatically merges the session in the background after logging stops (<code>Off</code>,
+                    <code>One workbook</code>, or <code>One workbook per day</code>) into
+                    <code>&lt;session&gt;/merged</code> — see <a href="#merge-session">Merging Sessions</a>.</td>
+            </tr>
+            <tr>
+                <td>Logs to merge</td>
+                <td>Event + fixed-step logs</td>
+                <td>Which logs automatic merge combines (<code>Event + fixed-step logs</code>, <code>Event log</code>,
+                    or <code>Fixed-step log</code>). Any log not enabled for the session is skipped.</td>
+            </tr>
+            <tr>
+                <td>Keep the merged CSV</td>
+                <td>on</td>
+                <td>Saves the merged <code>.csv</code> next to each <code>.xlsx</code> so the Analysis Suite opens it
+                    about 100× faster.</td>
             </tr>
         </table>
 
@@ -2257,6 +2412,15 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
 
         <p>Additional Analysis tools include:</p>
         <ul>
+            <li><strong>Custom Math Channels (Safe Formula Engine):</strong> Create derived curves from loaded signals
+                using bracketed signal names (e.g. <code>[Pack Voltage] * [Pack Current]</code>,
+                <code>diff([SOC])</code>, <code>integral([Pack Current]) / 3600</code>, or
+                <code>np.where([Pack Current] &gt; 0, [Pack Current], 0)</code>). Formulas are compiled by a sandboxed
+                AST evaluator (no arbitrary Python execution) supporting arithmetic operators, <code>diff</code> /
+                <code>deriv</code>, gap-safe trapezoidal <code>integral</code> / <code>cumsum</code>,
+                <code>pi</code> / <code>e</code>, comparisons, and allow-listed <code>np.*</code> math functions. On
+                logging sessions, math channels are computed from full-resolution visible data (never from zoomed-out
+                min/max envelopes).</li>
             <li><strong>Scatter:</strong> open the X-Y Plotter. The Plotter allows you to plot any two signals against
                 each other (e.g., Voltage vs Current) across the visible time range, automatically applying 1D linear
                 regression (best-fit line) and calculating the R-squared correlation coefficient. The X-Y Plotter window
@@ -2353,6 +2517,12 @@ EE             ← footer (1 byte, from Protocol.footer)</pre>
                         PollingSchedule</em>)</li>
                 <li><code>serial_defaults.csv</code> or <code>serialdefaults.csv</code> (maps to <em>Sheet 10 —
                         SerialDefaults</em>)</li>
+                <li><code>sequence_counters.csv</code> or <code>sequencecounters.csv</code> (maps to <em>Sheet 11 —
+                        SequenceCounters</em>)</li>
+                <li><code>value_rules.csv</code> or <code>valuerules.csv</code> (maps to <em>Sheet 12 —
+                        ValueRules</em>)</li>
+                <li><code>derived.csv</code> (maps to <em>Sheet 13 — Derived</em>)</li>
+                <li><code>logging.csv</code> (maps to <em>Sheet 14 — Logging</em>)</li>
                 <li><code>frame_config.csv</code> or <code>frameconfig.csv</code> (maps to <em>Legacy —
                         FrameConfig</em>)</li>
             </ul>
@@ -2412,7 +2582,7 @@ WARNING: frame 0x1F0 / Balancing_Status: bytes 2..3 lie beyond the frame's paylo
                     <ul style="margin: 4px 0 0 16px; padding: 0;">
                         <li><code>framed</code>: Custom framed serial / UART packets (Header, Length, Frame ID, CRC, Footer).</li>
                         <li><code>waveshare_can_variable_length</code> (or <code>waveshare_can</code>, <code>variable_length</code>): Waveshare USB-CAN <strong>Variable-Length Protocol</strong> (4–12 bytes per packet starting with <code>0xAA</code>, type/DLC byte, CAN ID, payload, ending with <code>0x55</code>).</li>
-                        <li><code>waveshare_can_20_bytes</code> (or <code>fixed_20_bytes</code>): Waveshare USB-CAN <strong>Fixed 20-Byte Protocol</strong> (fixed 20-byte packets starting with <code>0xAA 0x55</code> with trailing checksum).</li>
+                        <li><code>waveshare_can_20_bytes</code> (or <code>fixed_20_bytes</code>): Waveshare USB-CAN <strong>Fixed 20-Byte Protocol</strong> (strict 20-byte packets starting with <code>0xAA 0x55 0x01</code>, standard/extended ID bounds, DLC <code>0..8</code>, reserved byte <code>0x00</code>, and trailing 8-bit sum checksum; rejects 19-byte dropped-byte slips and structural mismatches to prevent data corruption).</li>
                     </ul>
                 </td>
             </tr>
@@ -3700,9 +3870,9 @@ Energy    [Power]                         Wh    integral_hours</pre>
                     (default). A log the session does not have is skipped.</td>
             </tr>
         </table>
-        <p>The merge option is also in <strong>Settings → Logging Settings</strong> (“Merge when logging
+        <p>The merge option is also in <strong>Tools → Logging Settings</strong> (“Merge when logging
             stops”). The merge never blocks the window; the Activity Log and a short notice say when it is done.
-            If it fails, Tools → Merge Session can run it again.</p>
+            If it fails, <a href="#merge-session">Tools → Merge Session…</a> can run it again.</p>
 
         <h3 id="config-import">Importing, Previewing &amp; Restoring a Configuration</h3>
         <p>Loading a configuration never changes anything until you confirm it:</p>
@@ -3903,6 +4073,12 @@ CAN Monitor    | waveshare_can  | AA         | 55         | TRUE</pre>
             <pre>id_or_address | signal_name   | data_type | scale | offset | unit
 0x02F0        | Motor_RPM     | int16     | 1     | 0      | RPM
 0x18FF50E5    | Pack_Voltage  | uint16    | 0.01  | 0      | V</pre>
+            <p><strong>Fixed 20-byte mode:</strong> If your adapter is configured for the Waveshare fixed 20-byte
+                protocol (commonly at <code>2000000</code> baud), set <code>parser_type = waveshare_can_20_bytes</code>
+                and <code>header_hex = AA 55</code> (leave <code>footer_hex</code> blank). If the status bar reports
+                <code>Driver errors</code> (<code>hardware_overrun</code> / <code>framing_error</code>) at 2,000,000
+                baud, check the USB cable, disable Windows USB selective suspend, or test a lower serial baud rate —
+                Bytehound rejects corrupted frames automatically so bad values never enter your logs.</p>
         </div>
 
         <!-- Section 6 -->
@@ -3974,6 +4150,9 @@ CAN Monitor    | waveshare_can  | AA         | 55         | TRUE</pre>
             connection status, packet counters, and the tail of the internal application log. You can paste this
             directly into a bug report to provide all necessary context in one step without needing to manually hunt
             down the log file.</p>
+        <p><strong>Help → Report Issue</strong> submits a bug report directly to the public Bytehound GitHub issue
+            tracker. For privacy, your loaded configuration file and application settings are <strong>not</strong>
+            attached unless you explicitly tick the attachment checkbox.</p>
 
         <!-- Section 7 -->
         <h2 id="section-7">7. Application Limitations &amp; Safety Caveats</h2>
@@ -3982,16 +4161,26 @@ CAN Monitor    | waveshare_can  | AA         | 55         | TRUE</pre>
 
         <h3>Performance &amp; Packet Processing Rates</h3>
         <ul>
-            <li><strong>Maximum Frame Rate Limit:</strong> The Qt GUI telemetry pipeline is optimized and verified to
-                handle packet rates up to <strong>1000 Hz (1 kHz)</strong>. Above this rate, packet processing and UI
-                redraw operations may consume significant CPU resources.</li>
+            <li><strong>Rated GUI &amp; Transport Performance:</strong> Bytehound's worker-thread capture and logging
+                pipeline is hardware-verified on STM32G474RE (ST-LINK VCP) at <strong>115,200, 921,600, and 2,000,000
+                    baud</strong> (sustained transport up to <strong>~9,400 frames/s</strong> and 80,000-frame
+                line-rate bursts with zero loss, even under full CPU load). The real-time GUI latency gate is rated
+                at <strong>3,000 frames/s</strong> (p99 ≤ 50 ms, max ≤ 250 ms with active logging and segment
+                rotation). Above the rated rate, visual rendering may coalesce/decimate while serial capture,
+                <code>.bhraw</code> recording, and session logging remain lossless.</li>
+            <li><strong>Upstream USB-Serial Buffering:</strong> Bytehound requests a 4 MiB OS serial receive buffer,
+                but Windows <code>usbser.sys</code> and USB-UART bridges (such as ST-LINK VCP or CH340 without
+                hardware RTS/CTS flow control) may grant significantly smaller effective buffers (e.g. ~16 KB / ~100 ms
+                at 2 Mbaud). Use <a href="#sheet-sequencecounters">SequenceCounters</a> whenever your device supports
+                a rolling counter so any upstream loss is detected immediately and counted exactly.</li>
             <li><strong>Queue Saturation (<code>⚠️ Queue Saturated</code>):</strong> If incoming serial data rates
                 exceed the system's capacity, or if the OS stalls the GUI thread (e.g., during window dragging), the
-                serial packet queue or log flush queue may saturate. When this happens, a yellow warning badge appears
-                in the bottom status bar, and newer packets/logs will be dropped to protect system memory. <strong>Click
-                    the badge to dismiss it.</strong> If it reappears, the underlying condition persists — reduce the
-                incoming data rate, increase the flush interval under <strong>Tools → Logging Settings</strong>, or
-                close unused dock panels to free up the GUI thread.</li>
+                display packet queue or log flush queue may saturate. When this happens, a yellow warning badge appears
+                in the bottom status bar; display throttling only affects UI presentation and never suppresses raw
+                capture or worker-side logging. <strong>Click the badge to dismiss it.</strong> If it reappears, reduce
+                the incoming data rate, check USB power settings, or close unused dock panels.</li>
+            <li><strong>Network Transport Scope:</strong> TCP and UDP transports currently use IPv4
+                (<code>AF_INET</code>) only.</li>
             <li><strong>Odd Byte Widths:</strong> Decoded signal widths of 3, 5, 6, and 7 bytes are optimized using
                 zero-copy <code>struct.unpack_from</code> combined with bitwise shifting and masking, eliminating the
                 performance penalty of slicing and matching power-of-two decoding performance.</li>

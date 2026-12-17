@@ -641,7 +641,7 @@ class WaveshareCanParser(ParserProtocol):
                         return None, pos - self._offset
                     return None, 0
 
-            if avail < 19:
+            if avail < 20:
                 return None, 0
 
             buf_mv = memoryview(self._buf)[self._offset:]
@@ -669,24 +669,81 @@ class WaveshareCanParser(ParserProtocol):
         finally:
             buf_mv.release()
 
+    @staticmethod
+    def _candidate_fixed_frame_id(buf_mv: memoryview, length: int) -> int:
+        """Best-effort CAN ID for rejected-frame logs when the header is intact."""
+        if length >= 9 and buf_mv[2] == 0x01 and buf_mv[3] in (0x01, 0x02) and buf_mv[4] in (0x01, 0x02):
+            fid = int.from_bytes(buf_mv[5:9], byteorder="little")
+            max_id = 0x7FF if buf_mv[3] == 0x01 else 0x1FFFFFFF
+            if fid <= max_id:
+                return fid
+        return 0
+
     def _parse_fixed(self, buf_mv: memoryview, avail: int) -> Tuple[Optional[ParsedPacket], int]:
+        # Fixed 20-byte Waveshare USB-CAN-A packet layout:
+        #   [0..1]  0xAA 0x55  packet header
+        #   [2]     0x01       type (CAN data packet)
+        #   [3]     0x01/0x02  standard (11-bit) / extended (29-bit)
+        #   [4]     0x01/0x02  data / remote frame
+        #   [5..8]  uint32 LE  CAN ID (<= 0x7FF std, <= 0x1FFFFFFF ext)
+        #   [9]     0..8       DLC
+        #   [10..17]           8-byte data field (first DLC bytes used)
+        #   [18]    0x00       reserved byte (always 0x00)
+        #   [19]               checksum = sum(bytes[2:19]) & 0xFF == (sum(bytes[:19]) + 1) & 0xFF
+        #
+        # Earlier code accepted 19-byte packets whose 8-bit sum matched. In
+        # practice a 19-byte packet between AA 55 headers is a 20-byte frame
+        # that lost a byte on the UART: whenever the lost byte was 0x00, the
+        # 8-bit sum still matched and shifted payload bytes decoded as wildly
+        # corrupted values (e.g. 67 kV / 3.49 MV Pack_Voltage in real logs).
+        # Structural header/reserved checks also catch truncated+merged frames
+        # whose 8-bit sum collides by chance (1 in 256).
 
-        # 1. Check for 19-byte frame (Waveshare firmware sometimes omits the 0x00 pad byte):
-        chk_19 = (sum(buf_mv[:18]) + 1) & 0xFF
-        is_19 = False
-        if buf_mv[18] == chk_19:
-            # If followed immediately by next AA 55 header or buffer boundary
-            if (
-                avail == 19
-                or (avail >= 21 and buf_mv[19] == 0xAA and buf_mv[20] == 0x55)
-                or (avail == 20 and buf_mv[19] == 0xAA)
-            ):
-                is_19 = True
+        # If the next packet's AA 55 01 header starts at index 19, 1 byte was
+        # dropped from this 20-byte packet (framing slip).
+        if (
+            avail >= 21
+            and buf_mv[19] == 0xAA
+            and buf_mv[20] == 0x55
+            and (avail < 22 or buf_mv[21] == 0x01)
+        ):
+            pkt = ParsedPacket(
+                raw=bytes(buf_mv[:19]),
+                frame_id=self._candidate_fixed_frame_id(buf_mv, 19),
+                payload=b"",
+                ok=False,
+                error="Waveshare CAN framing slip: 19 bytes before next packet header",
+            )
+            return pkt, 19
 
-        if is_19:
-            raw = bytes(buf_mv[:19])
-            dlc = min(buf_mv[9], 8)
-            frame_id = int.from_bytes(buf_mv[5:9], byteorder='little')
+        # Structural validation of fixed protocol fields + 8-bit checksum.
+        pkt_type = buf_mv[2]
+        frame_type = buf_mv[3]
+        frame_fmt = buf_mv[4]
+        frame_id = int.from_bytes(buf_mv[5:9], byteorder="little")
+        dlc = buf_mv[9]
+        reserved = buf_mv[18]
+        expected_chk = (sum(buf_mv[:19]) + 1) & 0xFF
+        received_chk = buf_mv[19]
+
+        struct_err: Optional[str] = None
+        if pkt_type != 0x01:
+            struct_err = f"Waveshare CAN invalid packet type: 0x{pkt_type:02X}"
+        elif frame_type not in (0x01, 0x02):
+            struct_err = f"Waveshare CAN invalid frame type: 0x{frame_type:02X}"
+        elif frame_fmt not in (0x01, 0x02):
+            struct_err = f"Waveshare CAN invalid frame format: 0x{frame_fmt:02X}"
+        elif dlc > 8:
+            struct_err = f"Waveshare CAN invalid DLC: {dlc}"
+        elif reserved != 0x00:
+            struct_err = f"Waveshare CAN invalid reserved byte: 0x{reserved:02X}"
+        elif frame_type == 0x01 and frame_id > 0x7FF:
+            struct_err = f"Waveshare CAN standard ID out of range: 0x{frame_id:X}"
+        elif frame_type == 0x02 and frame_id > 0x1FFFFFFF:
+            struct_err = f"Waveshare CAN extended ID out of range: 0x{frame_id:X}"
+
+        if struct_err is None and expected_chk == received_chk:
+            raw = bytes(buf_mv[:20])
             payload = bytes(buf_mv[10 : 10 + dlc])
             pkt = ParsedPacket(
                 raw=raw,
@@ -695,59 +752,35 @@ class WaveshareCanParser(ParserProtocol):
                 ok=True,
                 error=None,
             )
-            return pkt, 19
+            return pkt, 20
 
-        # 2. Check if the next header is already at index 19 (meaning 1 byte was dropped on the wire)
-        if avail >= 21 and buf_mv[19] == 0xAA and buf_mv[20] == 0x55:
-            pkt = ParsedPacket(
-                raw=bytes(buf_mv[:19]),
-                frame_id=0,
-                payload=b"",
-                ok=False,
-                error="Waveshare CAN framing slip: 19 bytes before next packet header",
-            )
-            return pkt, 19
-
-        # If exactly 20 bytes and byte 19 is 0xAA, wait for byte 20 to check if it's 0x55 (next packet header)
+        # If exactly 20 bytes are buffered and byte 19 is 0xAA, wait for byte 20
+        # so a 19-byte framing slip followed by AA 55 is classified cleanly.
         if avail == 20 and buf_mv[19] == 0xAA:
             return None, 0
 
-        if avail < 20:
-            return None, 0
-
-        # 3. Verify standard 20-byte checksum: (sum of first 19 bytes + 1) & 0xFF
-        expected_chk = (sum(buf_mv[:19]) + 1) & 0xFF
-        received_chk = buf_mv[19]
-        if expected_chk != received_chk:
-            # Resynchronize: check if another 0xAA 0x55 header is present starting at index 1
-            next_header = -1
-            for k in range(1, avail - 1):
-                if buf_mv[k] == 0xAA and buf_mv[k + 1] == 0x55:
-                    next_header = k
-                    break
-            advance_bytes = next_header if next_header != -1 else 1
-            pkt = ParsedPacket(
-                raw=bytes(buf_mv[:advance_bytes if next_header != -1 else 20]),
-                frame_id=0,
-                payload=b"",
-                ok=False,
-                error=f"Waveshare CAN checksum mismatch: expected 0x{expected_chk:02X}, got 0x{received_chk:02X}",
-            )
-            return pkt, advance_bytes
-
-        raw = bytes(buf_mv[:20])
-        dlc = min(buf_mv[9], 8)
-        frame_id = int.from_bytes(buf_mv[5:9], byteorder='little')
-        payload = bytes(buf_mv[10 : 10 + dlc])
-
-        pkt = ParsedPacket(
-            raw=raw,
-            frame_id=frame_id,
-            payload=payload,
-            ok=True,
-            error=None,
+        # Resynchronize to the next AA 55 header (if already in the buffer) so a
+        # truncated frame does not swallow the start of the following packet.
+        next_header = -1
+        for k in range(1, avail - 1):
+            if buf_mv[k] == 0xAA and buf_mv[k + 1] == 0x55:
+                next_header = k
+                break
+        advance_bytes = next_header if next_header != -1 else 1
+        raw_len = advance_bytes if next_header != -1 else 20
+        err_msg = (
+            struct_err
+            if struct_err is not None
+            else f"Waveshare CAN checksum mismatch: expected 0x{expected_chk:02X}, got 0x{received_chk:02X}"
         )
-        return pkt, 20
+        pkt = ParsedPacket(
+            raw=bytes(buf_mv[:raw_len]),
+            frame_id=self._candidate_fixed_frame_id(buf_mv, raw_len),
+            payload=b"",
+            ok=False,
+            error=err_msg,
+        )
+        return pkt, advance_bytes
 
     def _parse_variable(self, buf_mv: memoryview, avail: int) -> Tuple[Optional[ParsedPacket], int]:
         type_byte = buf_mv[1]

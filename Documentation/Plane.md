@@ -60,7 +60,20 @@ Updated after every phase. Release recommendation so far: **NOT READY**.
       flaw.)
 - [ ] **4.5 s stall** (one HIL run, 2026-10-17): mechanism identified at
       5,000 fps (GIL saturation + gen-2 GC 41→420 ms + backlog) but not
-      reproduced at the rated rate; **OPEN**
+      reproduced at the rated rate; **OPEN**. **Hardware re-check 2026-12-17
+      (NUCLEO-G474RE `bh-sim-g474 1.2.0` on COM8 @ 921,600 baud, 3,250 fps):**
+      caught a **249.4 ms GUI-thread stall** inside `SessionLog.tick()` →
+      `write_manifest()` → `os.fsync()` (also blocking capture worker on
+      `_seg_lock`). Moved disk check & heartbeat outside `_seg_lock` and made
+      periodic heartbeats atomic without `os.fsync` (`sync=False`; lifecycle
+      open/close/stop/recovery remain `sync=True`). Re-verified on COM8 (2×30 s
+      @ 3,250 fps): **p99 3.14 / 4.75 ms, max 18.79 / 27.15 ms, 0 ticks > 50 ms,
+      queue_max 101–105**; with `2x4` live plot grid (17 signals): **p99 29.33 ms,
+      max 146.48 ms, 0 ticks > 250 ms**; `gui_end_to_end`: **p99 6 ms, max 14 ms**.
+      Full 19-test HIL run (incl. new `partial_frames` and `waveshare_20byte_hil`
+      at 921.6k & 2M baud): **18/19 PASS**; `reader_pause` measured the real
+      `usbser.sys` + ST-LINK V3 effective buffer at **~16 KB (~100 ms @ 2 Mbaud)**
+      with 0 `ClearCommError` flags and 100% exact F12 gap detection (2,122..37,235)
 - Tested and rejected: Qt posted-event backlog as the cause; `gc.freeze()`
   (cuts GC pauses, not the stalls)
 
@@ -89,9 +102,18 @@ Updated after every phase. Release recommendation so far: **NOT READY**.
       it never had a real helper) and its "no watchdog needed" conclusion
       was wrong. Helpers now exit when the parent process ends; both the
       busy and idle tests fail without the watcher and pass with it
-- [ ] GUI responsiveness *while* finishing fails — NOT RUN
-- [ ] Application closed during finishing (non-daemon finishers keep the
-      process alive until done) — NOT RUN
+- [x] **GUI responsiveness while finishing fails — PASS (2026-12-17):**
+      `tests/test_finishing_resilience.py::test_gui_remains_responsive_while_finishing_fails`
+      rotates 3 segments in a real `MainWindow` while `run_isolated` raises
+      `HelperFailed`, `TimeoutError`, and `PermissionError`; GUI 10 ms timer
+      stays within gate (p99 ≤ 50 ms, max ≤ 250 ms), errors surface in
+      `session.json` (`closed_with_errors`) and Activity Log, CSVs preserved,
+      zero `.partial` or bogus `.xlsx` leftovers
+- [x] **Application closed during finishing — PASS (2026-12-17):**
+      `tests/test_finishing_resilience.py::test_app_closed_during_active_finishing_completes_cleanly_no_orphans`
+      closes a real `MainWindow` mid-finalization (real isolated helper);
+      process exits 0 once non-daemon finishers complete, session + xlsx valid,
+      zero `.partial`/`.tmp_data` and zero orphan helper processes
 
 **Phase 3 — serial and end-to-end integrity** — commit `5312b3b`, firmware 1.1.0 (`SET_SEQ`)
 
@@ -99,8 +121,29 @@ Updated after every phase. Release recommendation so far: **NOT READY**.
       CPU load on every core (`cpu_load`), shutdown while streaming
       (`shutdown_under_traffic`): **PASS** — every byte accounted, raw
       capture complete, close < 3 s
-- [ ] Device removal / USB reconnect — **NOT RUN** (needs a physical
-      unplug; target reset is covered by `device_reset`)
+- [x] **Device removal / USB reconnect (real lab capture, 2026-12-17):**
+      observed in `RVCE_Battery_Pack_Capacity_tesr` (`COM24 @ 2,000,000`,
+      `FileNotFoundError` → retry 1 → retry 2 → reconnected in 3.0 s → resumed
+      in seg 20). **Critical bug found and fixed:** the new worker reset its
+      cumulative counters to 0 while `SessionLog` kept the old worker's
+      baseline, recording `-29,795,791` bytes and `-2,322` rejected frames in
+      seg 20. Now cleared on disconnect/reconnect, refreshed live via
+      `integrity_provider`, and guarded against negative deltas
+      (`test_integrity_counters_reset_cleanly_after_reconnect_worker_replacement`).
+      Also fixes the 65 h soak ~0.3 s counter-lag finding at rotation/stop.
+- [x] **Waveshare CAN 20-byte real-data corruption (found in P3 & P1, fixed
+      2026-12-17):** `WaveshareCanParser._parse_fixed` accepted 19-byte
+      dropped-`0x00` frames whose 8-bit sum still matched (producing
+      67,157 V and 3,489,715 V `Pack_Voltage` spikes and fake `0x080002F2` IDs)
+      and did not check fixed header/reserved bytes (accepting truncated+merged
+      packets with 8-bit checksum collisions as 2193 °C temperatures). Fixed to
+      enforce strict 20-byte layout + reserved byte `0x00` + DLC/ID bounds +
+      resync; replaying all P3 & P1 `.bhraw` captures eliminates every outlier
+      (`Pack_Voltage` 47.15–56.56 V, `Temp` 27.2–62.0 °C, exact byte accounting)
+      and recovers 29 extra valid frames. Regression tests in
+      `tests/test_waveshare_can.py`. Also rate-limited serial driver-error
+      Activity Log warnings to 1/10 s (was 9,727 lines / 2.48 MB in P1) and
+      tightened `csv_cell` to `.12g` to eliminate CalcGroup `diff` float noise
 - [x] Reader pauses at 2 Mbaud (`reader_pause`, 7 runs): pauses ≤ 2 s
       lossless in 6 of 7 runs, ≤ 4 s in 4 of 5; 8 s loses 0.5–1.3 MB,
       16 s loses everything; one run lost data at 1 s (unexplained, not
@@ -175,7 +218,13 @@ Updated after every phase. Release recommendation so far: **NOT READY**.
       0, no fatal error (1 run)**. The original crash was intermittent
       (~2 of 6 runs), so one clean run does not prove it gone: the
       workaround stays until several clean normal-exit runs are recorded
-- [ ] Frozen exe closed normally / killed — NOT RUN (Phase 5)
+- [x] **Frozen exe closed normally / killed — PASS (2026-12-17):**
+      rebuilt `Bytehound.exe` (PyInstaller 6.20.0, Python 3.10.11, SHA-256
+      `F5388F13…`, 273.2 MB); normal close 3/3 (window in 1.9–4.1 s, title
+      `Bytehound v1.2.5`, exit 0, 0 leftovers), forced kill 1/1 (0 leftovers);
+      `--selftest-finish`, `--selftest-capture`, `--selftest-merge`,
+      `--validate` all PASS; `BYTEHOUND_TEST_NORMAL_EXIT=1` GUI subset 3/3
+      exit 0
 
 **Phase 5 — packaging**
 
@@ -222,12 +271,15 @@ device; `tools/hil/net_device.py` + `tools/hil/net_hil.py`)
 - [x] **Fixed (`07b2d6b`):** update installer downloaded to a fixed name
       in %TEMP% and launched later without re-checking (CWE-377/367) →
       private random directory + re-hash right before launch
-- [ ] **Open (Low):** math-channel `eval` with `__builtins__=None` and
-      `np` in scope is not a sandbox. Input is only the user's own
-      expressions from their own registry settings, so exploiting it
-      needs code execution as that user already. Recommended: AST
-      allow-list before eval (needs a compatibility review of existing
-      expressions)
+- [x] **Fixed (2026-12-17):** Analysis Suite math-channel `eval` (Bandit B307)
+      replaced with AST allow-list evaluator
+      (`app/decoder/expressions.py::compile_math_expression` +
+      `app/ui/log_io.py::eval_math_expression`). Preserves `np.<ufunc>`,
+      `diff`/`integral`, `pi`/`e`, and `np.where` while rejecting all arbitrary
+      attribute access and code execution (`tests/test_derived_signals.py`).
+      Bandit on `app/`: **0 High, 3 Medium** (all 3 `urllib.request.urlopen`
+      guarded by `require_https`), `pip-audit -r requirements.txt`: **0 known
+      vulnerabilities**
 - [x] **pip-audit 2.10.1** (installed into .venv only, approved
       2026-10-19; no existing package changed): `requirements.txt` → **no
       known vulnerabilities**. Installed environment: pillow 12.2.0 (25),
@@ -668,10 +720,13 @@ open at all (no `elapsed_ms` column). Now `app/serial_logging/session_analysis.p
       existing bug where an offset change or zoom dropped the smoothing);
       smoothing is not applied to a zoomed-out envelope
 - [x] Exact long-range percentiles (see Statistics above)
-- [ ] **Needs real lab logs:** measure analysis-cache disk use (~7 % of the
-      CSV on smooth synthetic data, 0.32 GB for 25.9 M rows × 10 signals;
-      noisy data compresses less). Sizing method documented in
-      `Documentation/long_run_lab_guide.md` §2
+- [x] **Measured on real lab logs (2026-12-17):**
+      - `Capacity_Cycle_Dchy_P3` (48 min, 5,855 rows, 83 signals): CSV 3.79 MB,
+        cache + summary 1.04 MB (**27.4 % of CSV**)
+      - `Capacity_Cycle_Dchg_P2` (5.2 h, 6 segs, 37,540 rows, 83 signals): CSV
+        24.75 MB, cache + summary 5.04 MB (**20.3 % of CSV**)
+      - `RVCE_Battery_Pack_Capacity_tesr` (18.9 h, 20 segs, 135,938 rows, 56
+        signals): CSV 73.15 MB, cache + summary 9.84 MB (**13.5 % of CSV**)
 
 ### 0.5 Part C — Canonical protocol configuration (protocol spec, phases 2–4)
 
@@ -956,14 +1011,10 @@ chamber log). Today the decoded log is event-driven (one row per poll cycle).
 
 ### 0.11 Known gaps and follow-ups (don't lose these)
 
-- **Flaky test (seen 2026-10-22, 1 of ~25 full runs):**
-  `test_raw_capture.py::test_rebuild_matches_live_decoded_log` received 213
-  of 600 frames within its 10 s deadline in a full run, passes alone (3/3).
-  Its fake TCP device sends 37-byte chunks with `time.sleep(0.0005)`, which
-  Windows rounds up to ~15.6 ms (~4 s per run normally, longer under load).
-  Not related to the change in that run (it uses none of the modified
-  modules). To fix: send larger chunks or wait on the device thread instead
-  of a fixed deadline.
+- [x] **Fixed (2026-12-17):** flaky
+  `test_raw_capture.py::test_rebuild_matches_live_decoded_log` (Windows
+  15.6 ms sleep quantization on every 37-byte chunk); now sleeps every 64
+  chunks while keeping 37-byte partial-frame splits.
 - **[FIXED in C6]** Portable zip shows v0.0.0 (found 2026-10-19, pre-existing since the
   spec was added):** the frozen app reads `version.json` beside the exe,
   but the spec bundles it into `_internal\`. The installer copies it next
@@ -989,12 +1040,10 @@ chamber log). Today the decoded log is event-driven (one row per poll cycle).
   own status once every report is written (verified: full suite 637 passed
   → exit 0; pass → 0, failure → 1, nothing collected → 5; JUnit XML still
   written). Still to check: the app's own exit path for the same pattern.
-- [ ] **8 PytestUnraisableExceptionWarnings** in a full run, reported under
-  `test_main.py` but allocated by
-  `test_logging.py::test_recover_temp_files_never_deletes_on_catastrophic_failure`
-  (it makes `Workbook.save` raise, leaving openpyxl's write-only generator
-  open). Test-induced, pre-existing; close the workbook in that error path
-  or in the test.
+- [x] **Fixed (2026-12-17):** **8 PytestUnraisableExceptionWarnings** —
+  `compile_csv_to_xlsx` now closes openpyxl write-only sheet generators in
+  `finally:` before `wb.close()`; verified with
+  `-W error::pytest.PytestUnraisableExceptionWarning`.
 - [ ] **One unexplained 4.5 s GUI stall** in one of eight `gui_end_to_end`
   runs after the lag fixes (the first run after segment finishing moved to
   the helper process; first spawn?). Not reproduced since; the stall sampler will name the

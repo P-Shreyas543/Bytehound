@@ -4,7 +4,7 @@
 
 Bytehound is a hardware-agnostic Python-based desktop application designed for hardware, firmware, and embedded systems developers. It provides a real-time environment for framed serial data logging, decoding, command transmission (TX), parameter editing, and live signal visualization. 
 
-Unlike traditional serial monitors that dump raw hex values or require custom Python scripts for each hardware project, Bytehound is **completely driven by user-defined CSV or Excel configurations**. The layout of binary packets, telemetry structures, register maps, and control commands are loaded dynamically from a configuration file, allowing developer teams to adapt the tool to any custom UART or Modbus RTU protocol without recompiling or altering the source code.
+Unlike traditional serial monitors that dump raw hex values or require custom Python scripts for each hardware project, Bytehound is **completely driven by user-defined CSV or Excel configurations**. The layout of binary packets, telemetry structures, register maps, and control commands are loaded dynamically from a configuration file, allowing developer teams to adapt the tool to any custom UART or Waveshare CAN protocol without recompiling or altering the source code.
 
 ---
 
@@ -13,11 +13,11 @@ Unlike traditional serial monitors that dump raw hex values or require custom Py
 ### Target Audience
 * **Embedded Software Engineers** debugging custom microcontrollers (STM32, NXP, AVR, ESP32).
 * **Hardware Test Engineers** performing automated logging or battery management system (BMS) stress-testing.
-* **Systems Integrators** working with Modbus RTU sensors, actuators, and industrial devices.
+* **Systems Integrators** working with custom serial/CAN sensors, actuators, and industrial devices.
 
 ### Core Goals
 * **Configuration-Driven Architecture**: Eliminate hard-coded frame layouts. All packet structures, scaling factors, enums, and command fields are described in user-editable spreadsheets.
-* **Accurate Protocol Decoding**: Support custom UART framed protocols (with configurable headers, footers, length bytes, and CRCs) as well as standard Modbus RTU.
+* **Accurate Protocol Decoding**: Support custom UART framed protocols (with configurable headers, footers, length bytes, and CRCs) as well as Waveshare USB-CAN adapters.
 * **Low-Latency Live Visualization**: Deliver high-performance, real-time multi-grid oscilloscope plotting (60 Hz UI refresh) alongside dynamic tabular views.
 * **Bi-directional Control**: Enable sending parameterized commands and editing registers via an inline parameter editor.
 * **Self-Contained Offline Execution**: Run locally as a compiled Windows executable without external server dependencies, database installations, cloud sync, or user logins.

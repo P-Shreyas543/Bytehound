@@ -70,6 +70,7 @@ def test_waveshare_parser_keeps_working_when_its_frames_are_retained(fixed):
         for i in range(3000):
             f = bytearray(20)
             f[0], f[1] = 0xAA, 0x55
+            f[2], f[3], f[4] = 0x01, 0x02, 0x01  # CAN data packet, extended ID (i goes to 2999), data frame
             f[5], f[6] = i & 0xFF, (i >> 8) & 0xFF
             f[9] = 4
             f[10:14] = b"TEST"
