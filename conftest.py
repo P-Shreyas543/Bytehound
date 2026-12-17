@@ -18,11 +18,75 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+# Test level classification (unit / integration / system / acceptance).
+# Directory-based for system/acceptance; file-based for integration modules
+# that construct MainWindow, spin up worker threads/sockets, or drive disk
+# sessions; everything else under tests/ is unit.
+INTEGRATION_MODULES = {
+    "test_analysis_suite_loading", "test_analysis_suite_ui", "test_boot_smoke",
+    "test_capture_process", "test_config_import_ui", "test_connection_dialog",
+    "test_finishing_resilience", "test_gui_load", "test_live_plot_correctness",
+    "test_live_plot_perf", "test_live_plot_ux", "test_main_window_layout",
+    "test_merge_session_gui", "test_polling_worker", "test_popups_and_logging_guarantees",
+    "test_reconnect", "test_serial_worker", "test_serial_workers_and_timing",
+    "test_session_gui", "test_session_logfile", "test_socket_io",
+    "test_warning_badge", "test_worker_session_logging",
+}
+_LEVEL_DIRS = {"system", "acceptance"}
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        path = Path(str(item.fspath))
+        level = next((p for p in path.parts if p in _LEVEL_DIRS), None)
+        if level is None:
+            level = "integration" if path.stem in INTEGRATION_MODULES else "unit"
+        item.add_marker(getattr(pytest.mark, level))
+
+
 @pytest.fixture(autouse=True)
 def mock_temp_log_recovery():
     """Ensure tests never block on the GUI recovery prompt for orphaned logs."""
     with patch("app.ui.main_window.MainWindow._check_and_recover_temp_logs", return_value=None):
         yield
+
+
+@pytest.fixture(autouse=True)
+def delete_leaked_windows():
+    """Delete top-level widgets a test created and left behind.
+
+    Tests close their MainWindow but never delete it, and MainWindow has no
+    WA_DeleteOnClose, so each test leaked a full window (plots, timers,
+    docks). Widgets that existed before the test (module or session fixtures)
+    are left alone. Any modal confirmation box raised during closeEvent is
+    answered No so cleanup never hangs.
+    """
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    def address(w):
+        return shiboken6.getCppPointer(w)[0]
+
+    app = QApplication.instance()
+    before = set(map(address, app.topLevelWidgets())) if app else set()
+    yield
+    app = QApplication.instance()
+    if app is None:
+        return
+    import pyqtgraph as pg
+
+    no_btn = QMessageBox.StandardButton.No
+    with patch.object(QMessageBox, "question", return_value=no_btn), \
+            patch.object(QMessageBox, "warning", return_value=no_btn), \
+            patch.object(QMessageBox, "exec", return_value=no_btn):
+        for w in app.topLevelWidgets():
+            if shiboken6.isValid(w) and address(w) not in before:
+                w.close()
+                for view in w.findChildren(pg.GraphicsView):
+                    view.close()
+                w.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 # ---------------------------------------------------------------------------

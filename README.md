@@ -71,8 +71,18 @@ built-in template (`app/resources/config_template`) and the test fixtures
 ## Test
 
 ```powershell
-pytest -q
+pytest -q                 # full suite
+pytest -q -m unit         # one level: unit | integration | system | acceptance
 ```
+
+Every test carries exactly one level marker (assigned in [`conftest.py`](conftest.py)):
+
+| Level | What it covers | Where |
+|---|---|---|
+| `unit` | One function or class in isolation | `tests/test_*.py` |
+| `integration` | Modules together: real `MainWindow`, worker threads, loggers on disk, sockets | modules in `INTEGRATION_MODULES` |
+| `system` | Complete app end-to-end against a simulated device over real wires | `tests/system/` |
+| `acceptance` | `ProjectRequirement.md` requirements checked from the user's point of view | `tests/acceptance/` |
 
 Manual hardware smoke scripts (not auto-collected) live in [`tools/smoke/`](tools/smoke/), e.g. [`smoke_headless.py`](tools/smoke/smoke_headless.py) and [`smoke_stress.py`](tools/smoke/smoke_stress.py); run them from the repository root (`python tools/smoke/smoke_headless.py --port COM7`). They require a connected device or the reference BMS simulator.
 
