@@ -1,8 +1,70 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
 import re
+import sys
+from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all
+
+
+def _build_win_version_info():
+    """Build a Windows VS_VERSION_INFO resource from version.json so the
+    frozen Bytehound.exe carries proper publisher/product/version metadata."""
+    if sys.platform != 'win32':
+        return None
+    try:
+        from PyInstaller.utils.win32.versioninfo import (
+            FixedFileInfo,
+            StringFileInfo,
+            StringStruct,
+            StringTable,
+            VarFileInfo,
+            VarStruct,
+            VSVersionInfo,
+        )
+        manifest = json.loads(Path('version.json').read_text(encoding='utf-8'))
+        ver_str = str(manifest.get('version', '0.0.0'))
+        parts = [int(p) for p in re.findall(r'\d+', ver_str)][:4]
+        while len(parts) < 4:
+            parts.append(0)
+        ver_tuple = tuple(parts)
+        company = str(manifest.get('Developer', 'Shreyas P'))
+        return VSVersionInfo(
+            ffi=FixedFileInfo(
+                filevers=ver_tuple,
+                prodvers=ver_tuple,
+                mask=0x3F,
+                flags=0x0,
+                OS=0x40004,
+                fileType=0x1,
+                subtype=0x0,
+                date=(0, 0),
+            ),
+            kids=[
+                StringFileInfo([
+                    StringTable(
+                        '040904B0',
+                        [
+                            StringStruct('CompanyName', company),
+                            StringStruct('FileDescription', 'Bytehound Telemetry Decoder and Logger'),
+                            StringStruct('FileVersion', f'{ver_str}.0'),
+                            StringStruct('InternalName', 'Bytehound'),
+                            StringStruct('LegalCopyright', f'Copyright (C) 2026 {company} (MIT License)'),
+                            StringStruct('OriginalFilename', 'Bytehound.exe'),
+                            StringStruct('ProductName', 'Bytehound'),
+                            StringStruct('ProductVersion', ver_str),
+                        ],
+                    )
+                ]),
+                VarFileInfo([VarStruct('Translation', [1033, 1200])]),
+            ],
+        )
+    except Exception:
+        return None
+
+
+_win_version_info = _build_win_version_info()
 
 block_cipher = None
 
@@ -123,6 +185,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon='branding/logo.ico',
+    version=_win_version_info,
     # Embed the logo as the exe's icon resource. Without this, Windows
     # falls back to a generic application icon everywhere the exe icon
     # is shown — taskbar, alt-tab, file explorer, and the Programs &

@@ -149,6 +149,8 @@ Help → View Documentation opens [`app/resources/index.html`](app/resources/ind
 
 Bytehound is offline-first and does not collect telemetry or transfer data over the network unless explicitly requested by the user — see [PRIVACY.md](PRIVACY.md) for the full Privacy & Code Signing Policy.
 
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
 ## License
 
 This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
