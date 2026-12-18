@@ -145,6 +145,10 @@ Help → View Documentation opens [`app/resources/index.html`](app/resources/ind
 | Asynchronous Decoded Logging | Offloads signal processing, enum resolution, and workbook compiling entirely to the background logger thread, eliminating UI lag. |
 | Stability Fixes | Fixed PySide disconnect warning and mocked dialog prompts in headless test suites to prevent freezes. |
 
+## Privacy & Code Signing
+
+Bytehound is offline-first and does not collect telemetry or transfer data over the network unless explicitly requested by the user — see [PRIVACY.md](PRIVACY.md) for the full Privacy & Code Signing Policy.
+
 ## License
 
 This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
