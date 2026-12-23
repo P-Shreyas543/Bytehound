@@ -51,6 +51,19 @@ from .analysis_widgets import OverlayViewBox
 
 
 
+def _saved_signal_key(raw) -> Optional[Tuple]:
+    """(frame_id, name) of a saved curve, or None if the entry is damaged.
+    QSettings returns the frame ID as text; calculated signals use "calc"."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    if raw[0] == "calc":
+        return ("calc", str(raw[1]))
+    try:
+        return (int(raw[0]), str(raw[1]))
+    except (TypeError, ValueError):
+        return None
+
+
 class PlotOrchestrationMixin:
     """MainWindow mixin holding the live-plot orchestration methods."""
 
@@ -379,12 +392,7 @@ class PlotOrchestrationMixin:
             for i in range(n):
                 raw = self._settings.value(f"plot/panel/{i}/keys", [])
                 if isinstance(raw, list):
-                    # QSettings serialises all values as strings; cast frame_id back to int.
-                    decoded = [
-                        ("calc" if k[0] == "calc" else int(k[0]), str(k[1]))
-                        for k in raw
-                        if isinstance(k, (list, tuple)) and len(k) == 2
-                    ]
+                    decoded = [key for key in map(_saved_signal_key, raw) if key is not None]
                 else:
                     decoded = []
                 panel_keys.append(decoded)

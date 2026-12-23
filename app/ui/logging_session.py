@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from ..serial_logging.decoded_logger import DecodedLogger
 from ..serial_logging.session import SessionLog, SessionSettings, find_unfinished_sessions, recover_session
 from .dialogs import LoggingSettingsDialog
+from .saved_settings import saved_str_list
 from .widgets import _BTN_PINK, _BTN_YELLOW
 
 
@@ -244,10 +245,7 @@ class LoggingSessionMixin:
         return self._start_logging_file(default_dir / f"auto_session_{timestamp}")
 
     def _remembered_session_folders(self) -> list:
-        raw = self._settings.value("logging/recent_sessions", []) or []
-        if isinstance(raw, str):
-            raw = [raw]
-        return [Path(p) for p in raw if p]
+        return [Path(p) for p in saved_str_list(self._settings, "logging/recent_sessions")]
 
     def _remember_session_folder(self, folder: Path) -> None:
         """Remember sessions saved outside the default folder so crash

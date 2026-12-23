@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from typing import Dict
 
@@ -52,6 +53,8 @@ def build_payload(command: TxCommandSpec, values: Dict[str, float]) -> bytes:
                 f"Missing value for TX field {field.field_name!r}"
             )
         val_float = float(value)
+        if not math.isfinite(val_float):
+            raise CommandBuildError(f"{field.field_name}: {val_float} is not a number that can be sent")
         _validate_bounds(field, val_float)
 
         if field.is_boolean:
@@ -92,7 +95,10 @@ def _encode_field_value(field: TxCommandFieldSpec, user_value: float) -> bytes:
         raw_float = (user_value - field.offset) / field.factor
         endian = "<" if field.byte_order == "little" else ">"
         fmt = "f" if field.fmt == "float32" else "d"
-        return struct.pack(endian + fmt, raw_float)
+        try:
+            return struct.pack(endian + fmt, raw_float)
+        except OverflowError as exc:
+            raise CommandBuildError(f"{field.field_name}: {raw_float:g} does not fit in {field.fmt}") from exc
 
     raw = round((user_value - field.offset) / field.factor)
     signed = field.fmt.startswith("int")

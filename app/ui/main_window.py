@@ -481,23 +481,17 @@ class MainWindow(
             except Exception as exc:
                 self._popup_critical("Preset Error", str(exc))
 
-    def _on_quick_plot_signal(self, signal_name: str, target_widget: Optional[QWidget] = None) -> None:
+    def _on_quick_plot_signal(self, key: Tuple[int, str], target_widget: Optional[QWidget] = None) -> None:
         if self._config is None:
             return
-        for frame_id, sigs in self._config.signals_by_frame.items():
-            for sig in sigs:
-                if sig.signal_name == signal_name:
-                    key = (frame_id, signal_name)
-                    if len(self._plot_panels) > 1:
-                        self._show_panel_selection_menu(key, target_widget)
-                    else:
-                        if key not in self._plot_keys:
-                            self._add_signal_to_panel(0, key)
-                        else:
-                            self._remove_signal_from_panel(0, key)
-                    if hasattr(self, "_cards_view") and self._cards_view is not None:
-                        self._cards_view.sync_plot_active_states(self._plot_panels)
-                    return
+        if len(self._plot_panels) > 1:
+            self._show_panel_selection_menu(key, target_widget)
+        elif key not in self._plot_keys:
+            self._add_signal_to_panel(0, key)
+        else:
+            self._remove_signal_from_panel(0, key)
+        if hasattr(self, "_cards_view") and self._cards_view is not None:
+            self._cards_view.sync_plot_active_states(self._plot_panels)
 
     def _show_panel_selection_menu(self, key: Tuple[int, str], target_widget: Optional[QWidget] = None) -> None:
         from PySide6.QtGui import QCursor
@@ -1145,8 +1139,8 @@ class MainWindow(
             title = "Closing" if reason == "Application closed" else "Saving Log"
             self._stop_logging(title=title)
             self._log_activity("[INFO] Logging auto-stopped on disconnect")
-        if hasattr(self, "_tx_frame_payload_cache"):
-            self._tx_frame_payload_cache.clear()
+        if hasattr(self, "_editor_recent_writes"):
+            self._editor_recent_writes.clear()
         if hasattr(self, "_latest_payload_by_frame"):
             self._latest_payload_by_frame.clear()
         if self._serial is not None:
@@ -1185,6 +1179,9 @@ class MainWindow(
         )
 
     def _attempt_connect(self, settings: SerialSettings, is_retry: bool = False) -> bool:
+        if self._serial is not None:
+            # Never leave a second worker running behind the new one.
+            self._disconnect(reason="Reconnecting", keep_logging=self._logging)
         self._seen_decode_warnings.clear()
         if hasattr(self, "_warning_badge") and self._warning_badge is not None:
             self._warning_badge.setVisible(False)
@@ -1276,6 +1273,12 @@ class MainWindow(
             self._log_activity("Disconnected")
             return
 
+        # --- Waiting to reconnect: stop trying -------------------------------
+        if self._reconnect_timer.isActive():
+            self._disconnect(reason="Disconnected")     # also ends a waiting log session
+            self._log_activity("[INFO] Automatic reconnect cancelled")
+            return
+
         # --- Not connected: open ConnectionDialog ---------------------------
         if self._config is None:
             self._popup_warning("Connect", "Please load a configuration first.")
@@ -1337,7 +1340,11 @@ class MainWindow(
         if self._saved_settings and getattr(self._saved_settings, "auto_reconnect", False):
             self._reconnect_attempts = 0
             self._log_activity("[INFO] Auto-reconnect is enabled. Scheduling reconnection in 1.0s...")
-            self._reconnect_timer.start(1000)
+            self._schedule_reconnect(1000)
+
+    def _schedule_reconnect(self, delay_ms: int) -> None:
+        self._reconnect_timer.start(delay_ms)
+        self._connect_action.setText("Cancel Reconnect")
 
     def _on_reconnect_timeout(self) -> None:
         if not self._saved_settings:
@@ -1357,7 +1364,7 @@ class MainWindow(
             # Exponential backoff: 1s, 2s, 4s, 8s, up to 16s
             backoff = min(16000, 1000 * (2 ** self._reconnect_attempts))
             self._log_activity(f"[INFO] Scheduling next reconnect attempt in {backoff / 1000:.0f} seconds...")
-            self._reconnect_timer.start(backoff)
+            self._schedule_reconnect(backoff)
 
     def _on_device_timeout(self) -> None:
         """Called when the device is connected but has sent no data for ≥ 3 s."""
@@ -1844,12 +1851,6 @@ class MainWindow(
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._log_activity("[SESSION] Close requested by user")
-        # Stop all recurring timers FIRST so they can't fire during teardown.
-        self._ui_timer.stop()
-        if hasattr(self, "_y_autofit_timer"):
-            self._y_autofit_timer.stop()
-        if hasattr(self, "_reconnect_timer"):
-            self._reconnect_timer.stop()
         # Warn if logging is active — data is safe (flushed per-frame) but
         # the user may not realise they are about to stop a recording.
         if self._logging:
@@ -1864,6 +1865,13 @@ class MainWindow(
             if reply != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        # From here on the window closes: stop all recurring timers so they
+        # can't fire during teardown.
+        self._ui_timer.stop()
+        if hasattr(self, "_y_autofit_timer"):
+            self._y_autofit_timer.stop()
+        if hasattr(self, "_reconnect_timer"):
+            self._reconnect_timer.stop()
         # Capture the session BEFORE _disconnect() nulls it in
         # _stop_logging(): its last segment may still be compiling / hashing,
         # and we own the only handle that lets us wait for it.

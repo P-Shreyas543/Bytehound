@@ -1,11 +1,12 @@
-"""Generic framed-packet and Modbus RTU parsers."""
+"""Generic framed-packet and Waveshare USB-CAN parsers."""
 
 from __future__ import annotations
 
 import abc
 import logging
+from collections import deque
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Deque, List, Optional, Tuple
 
 from . import crc as crc_mod
 from ..decoder.types import ProtocolConfig
@@ -19,6 +20,11 @@ _LOG = logging.getLogger("bytehound.protocol.parser")
 # partial frame that may be in flight at the trim boundary.
 _MAX_BUFFER_BYTES = 1_000_000
 _BUFFER_TAIL_BYTES = 4096  # how many recent bytes to keep when trimming
+
+# Upper bound on the bytes CRC-checked while looking for a frame to resync to,
+# per damaged frame. Real traffic needs a few hundred; the cap only stops a
+# payload full of header patterns from freezing the reader.
+_RESYNC_BUDGET_BYTES = 262_144
 
 
 LENGTH_MEANINGS = ("payload_only", "frame_total", "header_to_crc", "payload_plus_crc")
@@ -399,6 +405,22 @@ class ParserProtocol(abc.ABC):
 
 
 class FramedParser(ParserProtocol):
+    """Header / id / length / payload / CRC / footer frames.
+
+    A damaged length field can claim any number of the frames that follow it.
+    Two rules keep the loss to the damaged frame itself:
+
+    * a rejected frame gives back everything from the next real frame inside
+      the region it claimed (:meth:`_resync_point`);
+    * while a frame is still incomplete, two complete valid frames further on
+      prove that its length is wrong, so it is rejected without waiting for
+      the bytes it claims (:meth:`_overtaken_at`). One is not enough: a long
+      payload may legitimately contain a frame.
+
+    With an escape mode the delimiters already bound each frame, so a frame
+    never extends past the delimited block it arrived in.
+    """
+
     def __init__(self, protocol: ProtocolConfig) -> None:
         self.protocol = protocol
         self.stats = ParserStats()
@@ -406,22 +428,28 @@ class FramedParser(ParserProtocol):
         self._offset = 0
         # When escape_mode != "none" an outer unframer extracts complete
         # inner-frame blobs from the on-wire stream; those blobs are then
-        # appended to ``_buf`` and the existing header-search logic processes
-        # them as if no escaping had ever happened.
+        # appended to ``_buf``, with the end of each one in ``_block_ends``.
         self._unframer = (
             _Unframer(protocol.escape_mode, self.stats)
             if protocol.escape_mode != "none"
             else None
         )
+        self._block_ends: Deque[int] = deque()
+        self._fixed_size = (
+            len(protocol.header) + protocol.frame_id_size + protocol.length_size
+            + protocol.crc_size + len(protocol.footer)
+        )
+        self._reset_probe()
+
+    def _drop_front(self, count: int) -> None:
+        del self._buf[:count]
+        self._offset = max(0, self._offset - count)
+        if self._block_ends:
+            self._block_ends = deque(e - count for e in self._block_ends if e > count)
 
     def _compact_if_needed(self) -> None:
-        if self._offset > 0:
-            if self._offset >= len(self._buf):
-                self._buf.clear()
-                self._offset = 0
-            elif self._offset >= 8192:
-                del self._buf[:self._offset]
-                self._offset = 0
+        if self._offset >= 8192 or (self._offset and self._offset >= len(self._buf)):
+            self._drop_front(self._offset)
 
     def feed(self, data: bytes) -> None:
         self._compact_if_needed()
@@ -432,11 +460,14 @@ class FramedParser(ParserProtocol):
             self._unframer.feed(data)
             for inner in self._unframer.extract_frames():
                 self._buf.extend(inner)
+                self._block_ends.append(len(self._buf))
         if len(self._buf) - self._offset > _MAX_BUFFER_BYTES:
-            if self._offset > 0:
-                del self._buf[:self._offset]
-                self._offset = 0
-            self.stats.overflow_bytes += _trim_if_overflow(self._buf, "FramedParser")
+            self._drop_front(self._offset)
+            dropped = _trim_if_overflow(self._buf, "FramedParser")
+            self.stats.overflow_bytes += dropped
+            if dropped:
+                self._block_ends = deque(e - dropped for e in self._block_ends if e > dropped)
+                self._reset_probe()
 
     def extract_all(self) -> List[ParsedPacket]:
         out: List[ParsedPacket] = []
@@ -445,6 +476,7 @@ class FramedParser(ParserProtocol):
             if pkt is None and consumed == 0:
                 break
             self._offset += consumed
+            self._reset_probe()
             self._account(pkt, consumed)
             if pkt is not None:
                 out.append(pkt)
@@ -456,117 +488,189 @@ class FramedParser(ParserProtocol):
         return len(self._buf) - self._offset
 
     def _try_parse_one(self) -> Tuple[Optional[ParsedPacket], int]:
-        pc = self.protocol
-        header = pc.header
+        header = self.protocol.header
         if len(header) == 0:
             raise ValueError("Protocol header must not be empty")
 
-        avail = len(self._buf) - self._offset
-        if avail < len(header):
-            return None, 0
+        # ``end`` is where the readable data stops: the end of the buffer, or
+        # of the current delimited block — which is complete, so nothing in it
+        # is worth waiting for.
+        delimited = self._unframer is not None
+        if delimited:
+            while self._block_ends and self._block_ends[0] <= self._offset:
+                self._block_ends.popleft()
+            if not self._block_ends:
+                return None, 0
+            end = self._block_ends[0]
+        else:
+            end = len(self._buf)
 
-        idx = self._buf.find(header, self._offset)
+        avail = end - self._offset
+        if avail < len(header):
+            return None, avail if delimited else 0
+
+        idx = self._buf.find(header, self._offset, end)
         if idx == -1:
-            skip = max(0, avail - (len(header) - 1))
-            return None, skip
+            return None, avail if delimited else max(0, avail - (len(header) - 1))
         if idx > self._offset:
             return None, idx - self._offset
 
-        fixed_size = (
-            len(header) + pc.frame_id_size + pc.length_size
-            + pc.crc_size + len(pc.footer)
+        if avail < self._fixed_size:
+            return self._reject_incomplete(end, "is cut short") if delimited else (None, 0)
+
+        total_size = self._frame_size_at(self._offset)
+        if total_size is None:
+            # Not a possible length: the header marker was noise. Step past it.
+            return None, 1
+        if avail < total_size:
+            if delimited:
+                return self._reject_incomplete(end, "is cut short")
+            overtaken = self._overtaken_at(end)
+            if overtaken is None:
+                return None, 0
+            return self._reject_incomplete(
+                self._offset + overtaken, f"claims {total_size} bytes but other frames follow it")
+
+        raw = bytes(self._buf[self._offset : self._offset + total_size])
+        frame_id, payload, error = self._check_frame(raw)
+        if error is None:
+            return ParsedPacket(raw=raw, frame_id=frame_id, payload=payload, ok=True), total_size
+        consumed = self._resync_point(total_size, end, delimited)
+        return (
+            ParsedPacket(raw=raw[:consumed], frame_id=frame_id, payload=b"", ok=False, error=error),
+            consumed,
         )
-        if avail < fixed_size:
-            return None, 0
 
-        # Every view of the live buffer is released before returning: a view
-        # that outlives the call (e.g. kept alive by a retained frame) leaves
-        # the bytearray exported, and every later feed() then fails with
-        # BufferError — the worker drops what it read (task.md Phase 1).
-        buf_mv = memoryview(self._buf)[self._offset:]
-        try:
-            return self._parse_frame(buf_mv, header, fixed_size, avail)
-        finally:
-            buf_mv.release()
-
-    def _parse_frame(self, buf_mv: memoryview, header: bytes, fixed_size: int,
-                     avail: int) -> Tuple[Optional[ParsedPacket], int]:
+    def _reject_incomplete(self, until: int, reason: str) -> Tuple[ParsedPacket, int]:
         pc = self.protocol
+        raw = bytes(self._buf[self._offset : until])
+        frame_id = int.from_bytes(
+            raw[len(pc.header) : len(pc.header) + pc.frame_id_size], pc.frame_id_byte_order)
+        return (
+            ParsedPacket(raw=raw, frame_id=frame_id, payload=b"", ok=False,
+                         error=f"Length mismatch on frame 0x{frame_id:X}: frame {reason}"),
+            len(raw),
+        )
 
-        length_off = len(header) + pc.frame_id_size
-        length_bytes = bytes(buf_mv[length_off : length_off + pc.length_size])
+    def _frame_size_at(self, pos: int) -> Optional[int]:
+        """Total size claimed by the frame starting at ``pos``, or None when
+        its length field cannot belong to a real frame."""
+        pc = self.protocol
+        length_off = pos + len(pc.header) + pc.frame_id_size
         # length_byte_order falls back to frame_id_byte_order when not
         # explicitly configured. Backward-compatible with existing configs.
-        length_endian = pc.length_byte_order or pc.frame_id_byte_order
-        length_value = int.from_bytes(length_bytes, length_endian)
-
-        # Translate the on-wire length value into the payload size per the
-        # protocol's length_meaning. A negative result means the value is
-        # too small to be a real frame of this shape (e.g. frame_total < fixed
-        # bytes) — the bytes after the header marker are garbage; drop the
-        # header byte to resync.
+        length_value = int.from_bytes(
+            self._buf[length_off : length_off + pc.length_size],
+            pc.length_byte_order or pc.frame_id_byte_order)
         payload_len = decode_length_field(length_value, pc)
-        if payload_len < 0:
-            return None, 1
+        total_size = self._fixed_size + payload_len
+        # Never wait for a frame so large that _trim_if_overflow would cut it
+        # before it can be parsed.
+        if payload_len < 0 or total_size > _MAX_BUFFER_BYTES - 65536:
+            return None
+        return total_size
 
-        total_size = fixed_size + payload_len
-        # Ensure we don't wait for a frame so large that it would be truncated by
-        # _trim_if_overflow before it can be parsed.
-        if total_size > _MAX_BUFFER_BYTES - 65536:
-            return None, 1
-
-        if avail < total_size:
-            return None, 0
-
-        raw = bytes(buf_mv[:total_size])
-        fid_bytes = bytes(buf_mv[len(header) : len(header) + pc.frame_id_size])
-        frame_id = int.from_bytes(buf_mv[len(header) : len(header) + pc.frame_id_size], pc.frame_id_byte_order)
-
+    def _check_frame(self, raw: bytes) -> Tuple[int, bytes, Optional[str]]:
+        """Return ``(frame_id, payload, error)`` for one complete frame."""
+        pc = self.protocol
+        fid_off = len(pc.header)
+        length_off = fid_off + pc.frame_id_size
         payload_off = length_off + pc.length_size
-        payload = bytes(buf_mv[payload_off : payload_off + payload_len])
-
-        crc_off = payload_off + payload_len
-        received_crc = (
-            int.from_bytes(buf_mv[crc_off : crc_off + pc.crc_size], pc.crc_byte_order)
-            if pc.crc_size > 0 else 0
-        )
-
-        footer_off = crc_off + pc.crc_size
-        footer_bytes = bytes(buf_mv[footer_off : footer_off + len(pc.footer)])
-
-        coverage = crc_coverage_bytes(
-            header, fid_bytes, length_bytes, payload, footer_bytes, pc,
-        )
-
+        footer_off = len(raw) - len(pc.footer)
+        crc_off = footer_off - pc.crc_size
+        fid_bytes = raw[fid_off:length_off]
+        frame_id = int.from_bytes(fid_bytes, pc.frame_id_byte_order)
+        payload = raw[payload_off:crc_off]
+        footer = raw[footer_off:]
         if pc.crc_type != "none":
-            expected = crc_mod.compute(pc.crc_type, coverage)
-            if expected != received_crc:
-                return (
-                    ParsedPacket(
-                        raw=raw, frame_id=frame_id, payload=b"",
-                        ok=False,
-                        error=f"CRC mismatch on frame 0x{frame_id:X}: got 0x{received_crc:X}, expected 0x{expected:X}"
-                    ),
-                    total_size,
-                )
+            received = int.from_bytes(raw[crc_off:footer_off], pc.crc_byte_order)
+            expected = crc_mod.compute(pc.crc_type, crc_coverage_bytes(
+                pc.header, fid_bytes, raw[length_off:payload_off], payload, footer, pc))
+            if expected != received:
+                return frame_id, payload, (
+                    f"CRC mismatch on frame 0x{frame_id:X}: got 0x{received:X}, expected 0x{expected:X}")
+        if footer != pc.footer:
+            return frame_id, payload, f"Footer mismatch on frame 0x{frame_id:X}"
+        return frame_id, payload, None
 
-        if pc.footer and footer_bytes != pc.footer:
-            return (
-                ParsedPacket(
-                    raw=raw, frame_id=frame_id, payload=b"",
-                    ok=False,
-                    error=f"Footer mismatch on frame 0x{frame_id:X}",
-                ),
-                total_size,
-            )
+    def _valid_size_at(self, pos: int, end: int) -> Optional[int]:
+        """Size of the complete, valid frame at ``pos``; 0 if there is none,
+        None if the data stops before that can be decided."""
+        if end - pos < self._fixed_size:
+            return None
+        size = self._frame_size_at(pos)
+        if size is None:
+            return 0
+        if end - pos < size:
+            return None
+        self._probe_budget -= size
+        return size if self._check_frame(bytes(self._buf[pos : pos + size]))[2] is None else 0
 
-        return (
-            ParsedPacket(
-                raw=raw, frame_id=frame_id, payload=payload, ok=True, error=None
-            ),
-            total_size,
-        )
+    def _resync_point(self, total_size: int, end: int, delimited: bool) -> int:
+        """How much of a rejected frame's claimed region to consume.
 
+        Up to the first valid frame that starts inside it; failing that, up to
+        the first header whose frame has not fully arrived; failing that, all
+        of it — so one bad frame is still reported once, not once per byte.
+        """
+        header = self.protocol.header
+        region_end = self._offset + total_size
+        self._probe_budget = _RESYNC_BUDGET_BYTES
+        undecided: Optional[int] = None
+        pos = self._buf.find(header, self._offset + 1, end)
+        while pos != -1 and pos < region_end and self._probe_budget > 0:
+            size = self._valid_size_at(pos, end)
+            if size:
+                return pos - self._offset
+            if size is None and undecided is None:
+                undecided = pos
+            pos = self._buf.find(header, pos + 1, end)
+        if delimited:
+            return total_size
+        if undecided is not None:
+            return undecided - self._offset
+        if region_end == end:
+            # The next header itself may be split across reads.
+            for keep in range(min(len(header), total_size) - 1, 0, -1):
+                if self._buf.endswith(header[:keep]):
+                    return total_size - keep
+        return total_size
+
+    def _reset_probe(self) -> None:
+        # State of _overtaken_at for the frame now at _offset. Positions are
+        # relative to it, and each candidate is checked once, so waiting for a
+        # long frame costs time proportional to its size.
+        self._probe_next = 1
+        self._probe_waiting: List[int] = []
+        self._probe_valid: List[Tuple[int, int]] = []
+        self._probe_budget = _RESYNC_BUDGET_BYTES
+
+    def _overtaken_at(self, end: int) -> Optional[int]:
+        """Offset of the first of two valid frames found beyond the incomplete
+        frame at the front of the buffer, or None."""
+        if self.protocol.crc_type == "none":
+            return None  # nothing distinguishes a frame from payload bytes
+        header, base = self.protocol.header, self._offset
+        candidates, self._probe_waiting = self._probe_waiting, []
+        pos = self._buf.find(header, base + self._probe_next, end)
+        while pos != -1:
+            candidates.append(pos - base)
+            pos = self._buf.find(header, pos + 1, end)
+        self._probe_next = max(self._probe_next, end - base - len(header) + 1)
+        for rel in candidates:
+            if self._probe_budget <= 0:
+                break
+            size = self._valid_size_at(base + rel, end)
+            if size is None:
+                self._probe_waiting.append(rel)
+            elif size:
+                self._probe_valid.append((rel, rel + size))
+        self._probe_valid.sort()
+        if self._probe_valid:
+            first, first_end = self._probe_valid[0]
+            if any(start >= first_end for start, _ in self._probe_valid):
+                return first
+        return None
 
 
 class WaveshareCanParser(ParserProtocol):

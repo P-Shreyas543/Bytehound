@@ -25,9 +25,16 @@ import numpy as np
 
 _REF = re.compile(r"\[([^\[\]]+)\]")
 
+
+def _power(base: Any, exponent: Any) -> Any:
+    # Always in floating point: exact integer powers such as 9**9**9 would
+    # occupy the reader thread for minutes. Overflow gives inf, like "/ 0".
+    return np.power(np.asarray(base, dtype=float), exponent)[()]
+
+
 _BINOPS: Dict[type, Callable[[Any, Any], Any]] = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-    ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
+    ast.Div: operator.truediv, ast.Pow: _power, ast.Mod: operator.mod,
 }
 _CMPOPS: Dict[type, Callable[[Any, Any], Any]] = {
     ast.Lt: operator.lt, ast.LtE: operator.le,

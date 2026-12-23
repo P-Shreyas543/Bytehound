@@ -14,7 +14,7 @@ from openpyxl import load_workbook
 
 from app.decoder.config_loader import load_config
 from app.decoder.frame_decoder import decode_frame
-from app.serial_logging.session import SessionLog, SessionSettings, read_manifest
+from app.serial_logging.session import SESSION_FORMAT, SessionLog, SessionSettings, read_manifest
 from app.serial_logging.session_merge import MergeCancelled, MergeError, merge, merge_job, session_summary
 from tools.merge_session import main as merge_cli
 
@@ -226,3 +226,19 @@ def test_selftest_merge_passes_in_this_environment():
     from app.serial_logging.selftest import selftest_merge
 
     assert selftest_merge(rows=200) == 0
+
+
+def test_clock_set_back_over_midnight_keeps_every_row(tmp_path):
+    """Day A, B, then A again (time sync corrected the PC clock): the second
+    A must not overwrite the first."""
+    import json
+    folder = tmp_path / "session"
+    folder.mkdir()
+    times = ["2026-03-01 23:59:58", "2026-03-02 00:00:01", "2026-03-01 23:59:59"]
+    with (folder / "s1.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows([["time_local", "V"], *[[t, i] for i, t in enumerate(times)]])
+    (folder / "session.json").write_text(json.dumps({
+        "format": SESSION_FORMAT, "status": "finished", "segments": [{"index": 1, "files": {"event_csv": "s1.csv"}, "rows": {"event": 3}}]}))
+    results = merge(folder, split="day")
+    assert len({r["xlsx"] for r in results}) == 3
+    assert sum(len(_xlsx_rows(Path(r["xlsx"]))[1]) for r in results) == 3

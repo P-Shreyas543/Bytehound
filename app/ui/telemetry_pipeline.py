@@ -292,12 +292,12 @@ class TelemetryPipelineMixin:
 
             value_text = "-" if signal.scaled_value is None else _format_number(signal.scaled_value)
             disp_val = signal.display_value or value_text
-            for val_item in getattr(self, "_editor_value_items", {}).get(signal.signal_name, ()):
+            for val_item in getattr(self, "_editor_value_items", {}).get((signal.frame_id, signal.signal_name), ()):
                 val_item.setText(disp_val)
             for tx_val_lbl in getattr(self, "_tx_current_value_labels", {}).get(signal.signal_name, ()):
                 tx_val_lbl.setText(f"Current: {disp_val}")
             if hasattr(self, "_cards_view") and self._cards_view is not None:
-                self._cards_view.update_signal_value(signal.signal_name, signal.scaled_value if signal.scaled_value is not None else "-", getattr(signal, "status", "ok"))
+                self._cards_view.update_signal_value((signal.frame_id, signal.signal_name), signal.scaled_value if signal.scaled_value is not None else "-", getattr(signal, "status", "ok"))
 
         self._staged_signals_for_ui.clear()
 

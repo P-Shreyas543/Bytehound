@@ -134,7 +134,7 @@ def build_segment_cache(csv_path: Path, session_start_epoch: float, out_path: Op
     if t.size == 0:
         for level in LEVELS:
             arrays[f"L{level}/b"] = np.zeros(0, np.int64)
-    arrays["signals"] = np.array(names, dtype=object)
+    arrays["signals"] = np.array(names, dtype=str)
     tmp = out.with_name(out.name + ".partial")
     with tmp.open("wb") as fp:
         np.savez_compressed(fp, **arrays)
@@ -145,6 +145,18 @@ def build_segment_cache(csv_path: Path, session_start_epoch: float, out_path: Op
 # ---------------------------------------------------------------------------
 # Reading a session
 # ---------------------------------------------------------------------------
+
+def _cache_readable(path: Path) -> bool:
+    """False for a missing or damaged cache and for those of v1.2.6 and
+    earlier, which held pickled objects. Pickles run code when loaded and
+    session folders get passed around, so they are never loaded: the cache
+    is rebuilt from the CSV instead."""
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            return z["signals"].dtype.kind == "U"
+    except (OSError, zipfile.BadZipFile, ValueError, KeyError):
+        return False
+
 
 @dataclass
 class SegmentInfo:
@@ -235,7 +247,7 @@ class SessionSource:
     # -- caches --------------------------------------------------------------
 
     def missing_caches(self) -> List[SegmentInfo]:
-        return [s for s in self.segments if not s.cache.exists()]
+        return [s for s in self.segments if not _cache_readable(s.cache)]
 
     def ensure_caches(self, progress: Optional[Callable[[int, int], None]] = None) -> None:
         """Build analysis caches for segments that have none (older or
@@ -277,7 +289,7 @@ class SessionSource:
                     out[key] = arr
         if missing:
             try:
-                with np.load(seg.cache, allow_pickle=True) as z:
+                with np.load(seg.cache, allow_pickle=False) as z:
                     files = set(z.files)
                     loaded = {k: (z[k] if k in files else np.zeros(0)) for k in missing}
             except (OSError, zipfile.BadZipFile, ValueError) as exc:
@@ -303,7 +315,7 @@ class SessionSource:
         existing: Dict[str, np.ndarray] = {}
         if self.summary_path.exists():
             try:
-                with np.load(self.summary_path, allow_pickle=True) as z:
+                with np.load(self.summary_path, allow_pickle=False) as z:
                     existing = {k: z[k] for k in z.files}
             except (OSError, zipfile.BadZipFile, ValueError):
                 existing = {}
@@ -333,13 +345,13 @@ class SessionSource:
 
     def _summarise(self, segs: List[SegmentInfo], base: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
         level = LEVELS[-1]
-        names: List[str] = [str(n) for n in base.get("signals", np.zeros(0, dtype=object)).tolist()]
+        names: List[str] = [str(n) for n in base.get("signals", np.zeros(0, dtype=str)).tolist()]
         for s in segs:
             for n in self._array(s, "signals").tolist():
                 if n not in names:
                     names.append(n)
         out: Dict[str, np.ndarray] = {
-            "signals": np.array(names, dtype=object),
+            "signals": np.array(names, dtype=str),
             "segments": np.concatenate([base.get("segments", np.zeros(0, np.int64)),
                                         np.array([s.index for s in segs], dtype=np.int64)]),
         }

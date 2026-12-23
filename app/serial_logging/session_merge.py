@@ -130,6 +130,7 @@ def merge(folder: Path, kind: str = "event", split: str = "none", out: Optional[
     try:
         part: Optional[_Part] = None
         config_part = 1
+        label_uses: Dict[str, int] = {}
         current_day: Optional[str] = None
         done = 0
         for seg_index, path in sources:
@@ -153,6 +154,11 @@ def merge(folder: Path, kind: str = "event", split: str = "none", out: Optional[
                         if part is not None:
                             part.close()
                         label = stem + (f"_{day}" if day else "") + (f"_part{config_part}" if config_part > 1 else "")
+                        # The same day can come up twice (clock set back over
+                        # midnight): never reopen a file already written.
+                        label_uses[label] = label_uses.get(label, 0) + 1
+                        if label_uses[label] > 1:
+                            label += f"_again{label_uses[label] - 1}"
                         part = _Part(out / f"{label}.csv.partial", header)
                         parts.append(part)
                         current_day = day

@@ -9,6 +9,7 @@ same rows the live logger wrote.
 from __future__ import annotations
 
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -184,3 +185,26 @@ def test_worker_rotation_keeps_every_byte_in_exactly_one_file(tmp_path):
     worker._serial = None
     total = sum(len(d) for i in range(30) for _dir, _t, d in iter_raw_capture(tmp_path / f"r{i}.bhraw"))
     assert total == 7 * reads[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses RLIMIT_FSIZE to stand in for a full disk")
+def test_disk_full_in_the_middle_of_a_write_corrupts_nothing(tmp_path):
+    """The bytes that did fit must not be written again once there is space:
+    a duplicated half record made everything after it unreadable."""
+    import resource
+    records = [(RX, i / 1000, bytes([i % 256]) * 100) for i in range(2000)]
+    path = tmp_path / "full.bhraw"
+    cap = RawCapture(path, {}, flush_interval=0.02)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (50_011, hard))
+        for r in records:
+            cap.write(*r)
+        deadline = time.monotonic() + 10
+        while cap.error is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert cap.error is not None
+    cap.close()
+    assert list(iter_raw_capture(path)) == records

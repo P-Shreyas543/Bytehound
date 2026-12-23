@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import uuid
+from pathlib import Path
 from typing import Optional
 
 # Module-level logger. Routing to stderr / files is left to the host
@@ -53,6 +54,7 @@ from .log_io import (
     LogEntry, LogLoaderThread, _CSV_CACHE,
     SessionLoaderThread, SessionWindowThread, entry_value_at, eval_math_expression,
 )
+from .saved_settings import saved_int, saved_str_list
 from .xy_plot import XYPlotWindow
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -203,7 +205,7 @@ class CSVExportThread(QThread):
                         row = [f"{merged[i]:.6f}"]
                         for col in data_cols:
                             v = col[i]
-                            row.append("" if not np.isfinite(v) else f"{v:.6g}")
+                            row.append("" if not np.isfinite(v) else f"{v:.12g}")
                         w.writerow(row)
 
                     progress_pct = int((end_idx / total_rows) * 100)
@@ -237,6 +239,10 @@ class SessionExportThread(QThread):
                     progress=lambda pct, i=i: self.sigProgress.emit(
                         int((i * 100 + pct) / max(1, len(self.jobs)))),
                 )
+                if self.isInterruptionRequested():
+                    # A partial file looks like a complete one: remove it.
+                    Path(path).unlink(missing_ok=True)
+                    return
                 written.append(path)
             self.sigFinished.emit(written, total)
         except Exception as e:
@@ -294,7 +300,7 @@ class PlotImageExportThread(QThread):
 
     def run(self):
         try:
-            from PySide6.QtGui import QImage, QColor, QPainter, QPixmap
+            from PySide6.QtGui import QImage, QColor, QPainter
             from PySide6.QtCore import QMarginsF, Qt
 
             if self.mode == "PDF":
@@ -322,16 +328,16 @@ class PlotImageExportThread(QThread):
                 printer.setPageMargins(QMarginsF(10, 10, 10, 10))
 
                 painter = QPainter()
-                painter.begin(printer)
+                if not painter.begin(printer):
+                    raise OSError(f"Cannot write {self.path} (is it open in another program?)")
                 page_rect = printer.pageRect(QPrinter.DevicePixel)
-                pixmap = QPixmap.fromImage(canvas)
-                # Scale to fit page preserving aspect ratio
-                scaled = pixmap.scaled(
+                # QImage, not QPixmap: this is not the GUI thread. Scale to fit page preserving aspect ratio
+                scaled = canvas.scaled(
                     page_rect.width(), page_rect.height(),
                     Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 x_off = int((page_rect.width() - scaled.width()) / 2)
                 y_off = int((page_rect.height() - scaled.height()) / 2)
-                painter.drawPixmap(x_off, y_off, scaled)
+                painter.drawImage(x_off, y_off, scaled)
                 painter.end()
             else:
                 # PNG composite
@@ -349,7 +355,8 @@ class PlotImageExportThread(QThread):
                     painter.drawImage(0, y_offset, img)
                     y_offset += img.height() + 10
                 painter.end()
-                composite.save(self.path)
+                if not composite.save(self.path):
+                    raise OSError(f"Cannot write {self.path} (is it open in another program?)")
 
             self.sigFinished.emit(self.path)
         except Exception as e:
@@ -404,9 +411,7 @@ class AnalysisSuiteWindow(QMainWindow):
         self._qsettings = QSettings(APP_ORG, APP_NAME)
         # Legacy compat: _plot_height was used by an older slider-based UI.
         # Session files may still contain it; default to DEFAULT_PLOT_HEIGHT.
-        self._plot_height = int(
-            self._qsettings.value("analysis/plot_height", DEFAULT_PLOT_HEIGHT)
-        )
+        self._plot_height = saved_int(self._qsettings, "analysis/plot_height", DEFAULT_PLOT_HEIGHT)
         # Guard: True while we're programmatically populating the tree so the
         # model's rowsInserted signal (used to detect drag-drop) doesn't
         # mistake our own inserts for user drops.
@@ -1831,12 +1836,7 @@ class AnalysisSuiteWindow(QMainWindow):
     _RECENT_MAX = 10
 
     def _load_recent_files(self) -> list[str]:
-        raw = self._qsettings.value(self._RECENT_KEY, [])
-        if isinstance(raw, str):
-            raw = [raw]
-        if not isinstance(raw, list):
-            raw = []
-        return [p for p in raw if p and os.path.isfile(p)]
+        return [p for p in saved_str_list(self._qsettings, self._RECENT_KEY) if os.path.isfile(p)]
 
     def _save_recent_files(self):
         self._qsettings.setValue(self._RECENT_KEY, self._recent_files)
@@ -3513,58 +3513,6 @@ class AnalysisSuiteWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────────
     # Export
     # ──────────────────────────────────────────────────────────────────
-    def _export_visible_csv(self):
-        visible_logs = [e for e in self._logs.values() if e.visible]
-        checked_params = self._get_checked_params()
-        if not visible_logs or not checked_params:
-            self._popup_information("Export CSV", "Please load active logs and check at least one parameter.")
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Current View to CSV", get_analysis_dir(),
-            "CSV Files (*.csv)")
-        if not path:
-            return
-        if not path.lower().endswith('.csv'):
-            path += '.csv'
-
-        rows = []
-        x_range = None
-        if self._plot_widgets:
-            x_range = self._plot_widgets[0].getPlotItem().vb.viewRange()[0]
-
-        for entry in visible_logs:
-            t = entry.elapsed + entry.time_offset
-            for param in checked_params:
-                if param in entry.columns:
-                    y = entry.columns[param]
-                    curve_label = f"{entry.name or entry.id} · {param}"
-                    rows.append({
-                        "curve": curve_label,
-                        "log_name": entry.name or entry.id,
-                        "param": param,
-                        "x": t,
-                        "y": y,
-                        "x_range": x_range,
-                    })
-
-        if not rows:
-            self._popup_information("Export CSV", "No matching parameter series to export.")
-            return
-
-        self._status.showMessage("Exporting CSV...", 3000)
-        self._csv_export_thread = CSVExportThread(path, rows, rate=1, parent=self)
-        self._csv_export_thread.sigFinished.connect(
-            lambda out_path, row_count: self._status.showMessage(
-                f"Exported {row_count} rows to {os.path.basename(out_path)}", 5000
-            )
-        )
-        self._csv_export_thread.sigError.connect(
-            lambda err: self._popup_warning("Export Error", err)
-        )
-        self._csv_export_thread.finished.connect(lambda: setattr(self, "_csv_export_thread", None))
-        self._csv_export_thread.start()
-
     def _export_image(self):
         if not self._plot_widgets:
             self._popup_information("Export", "No plots to export.")
@@ -3678,8 +3626,9 @@ class AnalysisSuiteWindow(QMainWindow):
         for t in list(self._session_view_threads.values()):
             t.wait(10_000)
         self._stats_panel.shutdown(15_000)
-        export = getattr(self, "_session_export_thread", None)
-        if export is not None:
-            export.requestInterruption()
-            export.wait(15_000)
+        for name in ("_session_export_thread", "_export_thread"):
+            export = getattr(self, name, None)
+            if export is not None:
+                export.requestInterruption()
+                export.wait(15_000)
         super().closeEvent(event)

@@ -223,3 +223,55 @@ def test_offset_change_keeps_smoothing(qapp):
     finally:
         win.close()
         _pump(qapp, 0.2)
+
+
+def _open_with_first_param(win, qapp, folder):
+    win._open_logging_session(str(folder))
+    assert _pump(qapp, 60, until=lambda: len(win._logs) == 1)
+    entry = next(iter(win._logs.values()))
+    param = next(p for p in entry.available_params() if p.startswith("0x1000."))
+    tree = win._param_tree
+    next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount())
+         if tree.topLevelItem(i).text(0) == param).setCheckState(0, Qt.Checked)
+    assert _pump(qapp, 30, until=lambda: param in win._curves.get(entry.id, {}))
+    return entry, param
+
+
+def test_export_csv_of_a_session_writes_the_recorded_rows(qapp, session_folder, tmp_path, monkeypatch):
+    """File > Export CSV while zoomed out: the plot shows a min/max envelope,
+    the file must hold every recorded row."""
+    from app.serial_logging import session_analysis as sa
+    from app.ui import analysis_suite as asu
+    out = tmp_path / "view.csv"
+    monkeypatch.setattr(sa, "FULL_RES_LIMIT", 20_000)
+    monkeypatch.setattr(asu.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out), "CSV Files (*.csv)"))
+    monkeypatch.setattr(asu.QInputDialog, "getInt", lambda *a, **k: (1, True))
+    win = asu.AnalysisSuiteWindow()
+    try:
+        entry, param = _open_with_first_param(win, qapp, session_folder)
+        assert entry.view.level != 0
+        x0, x1 = win._visible_curve_rows()[0]["x_range"]
+        win._export_visible_csv()
+        assert _pump(qapp, 90, until=lambda: getattr(win, "_session_export_thread", None) is None and out.exists())
+        expected = sum(int(((t >= x0) & (t <= x1)).sum())
+                       for t in (entry.source._array(s, "t") for s in entry.source.segments))
+        assert len(pd.read_csv(out)) == expected
+    finally:
+        win.close()
+        _pump(qapp, 0.2)
+
+
+def test_cancelled_session_export_leaves_no_partial_file(qapp, session_folder, tmp_path):
+    from app.ui.analysis_suite import SessionExportThread
+    from app.serial_logging.session_analysis import SessionSource
+    from types import SimpleNamespace
+    src = SessionSource(session_folder)
+    src.ensure_caches()
+    out = tmp_path / "part.csv"
+    thread = SessionExportThread([(SimpleNamespace(source=src), src.signals()[:1], 0.0, src.duration, str(out))], False)
+    done = []
+    thread.sigFinished.connect(lambda *a: done.append(a))
+    thread.isInterruptionRequested = lambda: out.exists()      # cancelled while writing
+    thread.run()
+    assert done == []
+    assert not out.exists()

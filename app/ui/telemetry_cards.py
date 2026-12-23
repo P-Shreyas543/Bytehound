@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame,
@@ -15,10 +15,11 @@ from ..decoder.types import SignalSpec, FrameConfig
 class SignalCardWidget(QFrame):
     """Sleek visual telemetry card displaying real-time value, status, range gauge, and quick plot."""
 
-    quick_plot_requested = Signal(str, object)  # signal_name, target_widget
+    quick_plot_requested = Signal(object, object)  # (frame_id, signal_name), target_widget
 
     def __init__(self, spec: SignalSpec, parent=None):
         super().__init__(parent)
+        self.key = (spec.frame_id, spec.signal_name)
         self.signal_name = spec.signal_name
         self.unit = spec.unit or ""
         self.min_val = spec.min_value
@@ -49,7 +50,7 @@ class SignalCardWidget(QFrame):
         self.plot_btn.setAccessibleName(f"Quick plot {self.signal_name}")
         self.plot_btn.setFixedSize(24, 24)
         self.plot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.plot_btn.clicked.connect(lambda: self.quick_plot_requested.emit(self.signal_name, self.plot_btn))
+        self.plot_btn.clicked.connect(lambda: self.quick_plot_requested.emit(self.key, self.plot_btn))
 
         h_layout.addWidget(name_label, 1)
         h_layout.addWidget(self.plot_btn)
@@ -131,6 +132,18 @@ class SignalCardWidget(QFrame):
             widget.setText(text)
 
     def update_value(self, value: float | int | str, status: str = "ok") -> None:
+        if status != "ok":
+            error = "error" in str(status).lower() or "fault" in str(status).lower()
+            state = "error" if error else "warn"
+            has_value = isinstance(value, (int, float))
+            self._set_text(self.val_label, (f"{value:.3f}" if isinstance(value, float) else str(value)) if has_value else "--")
+            self._set_text(self.status_pill, state.upper())
+            self.status_pill.setToolTip(str(status))
+            self._set_state(self.status_pill, "status_type", state)
+            self._set_state(self.val_label, "value_state", state)
+            return
+        self.status_pill.setToolTip("")
+
         if self.is_boolean:
             try:
                 numeric = float(value)
@@ -158,26 +171,19 @@ class SignalCardWidget(QFrame):
         else:
             self._set_text(self.val_label, str(value))
 
-        status_lower = str(status).lower()
-        if "error" in status_lower or "fault" in status_lower:
-            pill, state = "ERROR", "error"
-        elif "warn" in status_lower:
-            pill, state = "WARN", "warn"
-        else:
-            pill, state = "OK", "ok"
-        self._set_text(self.status_pill, pill)
-        self._set_state(self.status_pill, "status_type", state)
-        self._set_state(self.val_label, "value_state", state)
+        self._set_text(self.status_pill, "OK")
+        self._set_state(self.status_pill, "status_type", "ok")
+        self._set_state(self.val_label, "value_state", "ok")
 
 
 class TelemetryCardsView(QWidget):
     """Grid container organizing signal cards into subsystem groups with live search filter."""
 
-    quick_plot_requested = Signal(str, object)  # signal_name, target_widget
+    quick_plot_requested = Signal(object, object)  # (frame_id, signal_name), target_widget
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._cards: Dict[str, SignalCardWidget] = {}
+        self._cards: Dict[Tuple[int, str], SignalCardWidget] = {}
         self._group_boxes: List[QGroupBox] = []
         self._config: Optional[FrameConfig] = None
         self._group_by = "subsystem"  # "subsystem" | "frame"
@@ -289,7 +295,7 @@ class TelemetryCardsView(QWidget):
             for i, spec in enumerate(specs):
                 card = SignalCardWidget(spec, parent=grp_box)
                 card.quick_plot_requested.connect(self.quick_plot_requested.emit)
-                self._cards[spec.signal_name] = card
+                self._cards[card.key] = card
                 row = i // col_count
                 col = i % col_count
                 grid.addWidget(card, row, col)
@@ -302,7 +308,7 @@ class TelemetryCardsView(QWidget):
 
     def _apply_filter(self, query: str) -> None:
         q = (query or "").strip().lower()
-        for card_name, card in self._cards.items():
+        for (_, card_name), card in self._cards.items():
             match = (not q) or (q in card_name.lower()) or (q in card.unit.lower()) or (q in card.group_name.lower()) or (q in card.frame_name.lower())
             card.setVisible(match)
 
@@ -320,24 +326,23 @@ class TelemetryCardsView(QWidget):
         self.empty_label.setVisible(not any_visible and bool(self._cards))
         self.scroll_area.setVisible(any_visible or not bool(self._cards))
 
-    def update_signal_value(self, signal_name: str, value: float | int | str, status: str = "ok") -> None:
-        if signal_name in self._cards:
-            self._cards[signal_name].update_value(value, status)
+    def update_signal_value(self, key: Tuple[int, str], value: float | int | str, status: str = "ok") -> None:
+        card = self._cards.get(key)
+        if card is not None:
+            card.update_value(value, status)
 
     def sync_plot_active_states(self, panels_or_keys: Any) -> None:
         """Synchronize checkmark selection states across all signal cards."""
-        card_panels: Dict[str, List[int]] = {}
+        card_panels: Dict[Tuple[int, str], List[int]] = {}
         if isinstance(panels_or_keys, list) and panels_or_keys and hasattr(panels_or_keys[0], "assigned_keys"):
             for idx, panel in enumerate(panels_or_keys):
                 for key in panel.assigned_keys:
-                    sig_name = key[1]
-                    card_panels.setdefault(sig_name, []).append(idx + 1)
+                    card_panels.setdefault(key, []).append(idx + 1)
         elif isinstance(panels_or_keys, (list, set, tuple)):
             for item in panels_or_keys:
                 if isinstance(item, tuple) and len(item) == 2:
-                    sig_name = item[1]
-                    card_panels.setdefault(sig_name, []).append(1)
+                    card_panels.setdefault(item, []).append(1)
 
-        for sig_name, card in self._cards.items():
-            assigned = card_panels.get(sig_name, [])
+        for key, card in self._cards.items():
+            assigned = card_panels.get(key, [])
             card.set_plot_active(bool(assigned), assigned)

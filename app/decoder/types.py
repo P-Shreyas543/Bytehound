@@ -332,6 +332,23 @@ class SignalSpec:
     def end_byte(self) -> int:
         return self.start_byte + self.byte_length
 
+    @property
+    def is_signed(self) -> bool:
+        return self.data_type.startswith("int") and self.bit_length != 1
+
+    @property
+    def payload_bits(self) -> int:
+        """Mask of the payload bits this signal owns; bit ``8*n + b`` is bit
+        ``b`` (0 = LSB) of payload byte ``n``."""
+        if self.bit_length is not None:
+            field = ((1 << self.bit_length) - 1) << (self.bit_offset or 0)
+            own = int.from_bytes(field.to_bytes(self.byte_length, self.endianness), "little")
+        elif self.is_boolean:
+            own = 1 << (self.bit_offset or 0)
+        else:
+            own = (1 << (8 * self.byte_length)) - 1
+        return own << (8 * self.start_byte)
+
 
 @dataclass(frozen=True)
 class DecodeWarning:

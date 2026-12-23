@@ -1,10 +1,18 @@
-"""Auto-extracted mixin."""
+"""Parameter Editor dock: write single signals back to the device."""
 
 from __future__ import annotations
 import struct
-from typing import Dict, List
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QSpinBox, QDoubleSpinBox, QTableWidgetItem, QPushButton, QSizePolicy
+import time
+from decimal import Decimal
+from typing import Dict, List, Optional, Tuple
+from PySide6.QtWidgets import QMessageBox, QWidget, QHBoxLayout, QSpinBox, QDoubleSpinBox, QTableWidgetItem, QPushButton, QSizePolicy
 from PySide6.QtCore import Qt
+
+from ..decoder.frame_decoder import encode_raw_into
+
+# How long a written value is assumed to be on its way back from the device.
+# After that the received payload is the truth, also if the device refused it.
+_READBACK_TIME_S = 3.0
 
 
 class ParameterEditorMixin:
@@ -12,11 +20,11 @@ class ParameterEditorMixin:
 
     def _populate_editor_table(self) -> None:
         self._editor_table.setRowCount(0)
-        # Index: signal_name -> list of value-cell QTableWidgetItem refs.
+        # Index: (frame_id, signal_name) -> list of value-cell QTableWidgetItem refs.
         # _apply_decoded looks rows up by name on every decoded signal of
         # every packet; a linear scan over rowCount() was O(rows * packets *
         # signals_per_packet) per UI flush. A dict turns that into O(1).
-        self._editor_value_items: Dict[str, List[QTableWidgetItem]] = {}
+        self._editor_value_items: Dict[Tuple[int, str], List[QTableWidgetItem]] = {}
         if not self._config:
             return
         # Filter out signals on rx-only frames — direction='rx' means we are
@@ -37,7 +45,6 @@ class ParameterEditorMixin:
             self._editor_table.setItem(0, 0, lbl)
             self._editor_table.setSpan(0, 0, 1, 4)
             return
-        _INT_TYPES = {"uint8", "int8", "uint16", "int16", "uint32", "int32"}
         for s in rw_signals:
             row = self._editor_table.rowCount()
             self._editor_table.insertRow(row)
@@ -47,31 +54,27 @@ class ParameterEditorMixin:
             curr_val = QTableWidgetItem("-")
             curr_val.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self._editor_table.setItem(row, 2, curr_val)
-            self._editor_value_items.setdefault(s.signal_name, []).append(curr_val)
+            self._editor_value_items.setdefault((s.frame_id, s.signal_name), []).append(curr_val)
 
             widget = QWidget()
             layout = QHBoxLayout(widget)
             layout.setContentsMargins(2, 1, 2, 1)
 
-            lo = s.min_value
-            hi = s.max_value
             if s.is_boolean:
                 inp = QSpinBox()
                 inp.setRange(0, 1)
                 inp.setToolTip("Boolean flag [0 or 1]")
-            elif s.data_type in _INT_TYPES or s.data_type.startswith("int") or s.data_type.startswith("uint"):
-                ilo = int(lo) if lo is not None else -2_147_483_648
-                ihi = int(hi) if hi is not None else  2_147_483_647
-                inp = QSpinBox()
-                inp.setRange(ilo, ihi)
-                inp.setToolTip(f"Integer  [{ilo} … {ihi}]")
             else:
-                flo = lo if lo is not None else -1e18
-                fhi = hi if hi is not None else  1e18
+                # A double spin box also for integer signals: the user enters
+                # the scaled value (12.5 A at scale 0.1), and QSpinBox cannot
+                # hold more than 31 bits.
+                lo, hi = _value_range(s)
                 inp = QDoubleSpinBox()
-                inp.setRange(flo, fhi)
-                inp.setDecimals(4)
-                inp.setToolTip(f"Float  [{flo:g} … {fhi:g}]")
+                inp.setDecimals(_decimals(s))
+                inp.setRange(lo, hi)
+                inp.setSingleStep(abs(s.scale) if _is_integer(s) and s.scale else 1.0)
+                inp.setMaximumWidth(160)
+                inp.setToolTip(f"{'Integer' if _is_integer(s) else 'Float'}  [{lo:.15g} … {hi:.15g}]")
 
             inp.setAccessibleName(f"Write {s.signal_name}")
 
@@ -110,57 +113,19 @@ class ParameterEditorMixin:
                 )
             raw = (val - signal.offset) / signal.scale
 
-            # Step 2: encode raw into bytes per data_type and byte_order
-            byteorder: str = signal.endianness   # "little" | "big"
-            dt: str = signal.data_type.lower()   # "uint8", "int16", "float32", "uint", etc.
-
-            if "float" in dt:
-                fmt = ("<" if byteorder == "little" else ">") + (
-                    "f" if signal.byte_length == 4 else "d"
-                )
-                encoded = struct.pack(fmt, float(raw))
-            else:
-                signed = dt.startswith("int") and not dt.startswith("uint")
-                val_int = round(raw)
-                encoded = val_int.to_bytes(signal.byte_length, byteorder, signed=signed)
-
-            if len(encoded) != signal.byte_length:
-                raise ValueError(
-                    f"Encoded value is {len(encoded)} bytes but signal expects {signal.byte_length}"
-                )
-
-            # Step 3: place encoded bytes at start_byte using bit-preservation payload cache
-            if not hasattr(self, "_tx_frame_payload_cache"):
-                self._tx_frame_payload_cache = {}
-
-            cached = self._tx_frame_payload_cache.get(signal.frame_id)
-            latest_payloads = getattr(self, "_latest_payload_by_frame", {})
-            latest = latest_payloads.get(signal.frame_id) if isinstance(latest_payloads, dict) else None
-            frame_def = self._config.frames.get(signal.frame_id) if self._config else None
-            target_len = max(
-                signal.end_byte,
-                frame_def.payload_length or 0 if frame_def else 0,
-                len(cached) if cached else 0,
-                len(latest) if latest else 0,
-            )
-            payload = bytearray(target_len)
-            source = cached if cached is not None else latest
-            if source:
-                payload[: min(len(source), target_len)] = source[:target_len]
-
+            # Step 2: place it into the frame, leaving every other bit alone
+            payload = self._payload_to_write(signal)
+            if payload is None:
+                return
             if signal.is_boolean:
-                bit_off = signal.bit_offset if signal.bit_offset is not None else 0
-                bit_val = 1 if round(raw) != 0 else 0
-                if bit_val:
-                    payload[signal.start_byte] |= (1 << bit_off)
-                else:
-                    payload[signal.start_byte] &= ~(1 << bit_off)
-            else:
-                payload[signal.start_byte:signal.end_byte] = encoded
+                raw = 1 if round(raw) != 0 else 0
+            elif _is_integer(signal):
+                raw = round(raw)
+            encode_raw_into(payload, signal, raw)
+            self._editor_recent_writes.setdefault(signal.frame_id, {})[signal.signal_name] = (
+                signal, raw, time.monotonic())
 
-            self._tx_frame_payload_cache[signal.frame_id] = payload
-
-            # Step 4: wrap in the full packet envelope (header + CRC + footer)
+            # Step 3: wrap in the full packet envelope (header + CRC + footer)
             pkt = build_packet(self._config.protocol, signal.frame_id, bytes(payload))
 
         except (OverflowError, struct.error, ValueError) as exc:
@@ -173,3 +138,71 @@ class ParameterEditorMixin:
             f"Write: {signal.signal_name} = {val} {signal.unit}  "
             f"(raw=0x{pkt.hex().upper()})"
         )
+
+    def _payload_to_write(self, signal) -> Optional[bytearray]:
+        """The payload of ``signal``'s frame as the device holds it now, or
+        None if the user decides not to send it.
+
+        That is the last payload received, plus writes too recent to have been
+        reported back. If nothing was received the other signals are unknown,
+        and sending the frame would set them to 0: ask first.
+        """
+        if not hasattr(self, "_editor_recent_writes"):
+            self._editor_recent_writes = {}
+        fid = signal.frame_id
+        writes = self._editor_recent_writes.setdefault(fid, {})
+        latest = getattr(self, "_latest_payload_by_frame", {}).get(fid)
+        now = time.monotonic()
+        if latest is not None:
+            for name in [n for n, (_, _, t) in writes.items() if now - t > _READBACK_TIME_S]:
+                del writes[name]
+        else:
+            unknown = [
+                s for s in self._config.signals_by_frame.get(fid, [])
+                if s.signal_name != signal.signal_name and s.signal_name not in writes
+            ]
+            if unknown:
+                names = ", ".join(s.signal_name for s in unknown[:12]) + (" …" if len(unknown) > 12 else "")
+                answer = QMessageBox.question(
+                    self if isinstance(self, QWidget) else None, "Write parameter",
+                    f"No data has been received for frame 0x{fid:X} yet, so the current values of its "
+                    f"other signals are unknown.\n\nWriting {signal.signal_name} now also sends 0 for: "
+                    f"{names}.\n\nSend anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                if answer != QMessageBox.StandardButton.Yes:
+                    return None
+                writes.update({s.signal_name: (s, 0, now) for s in unknown})
+
+        frame_def = self._config.frames.get(fid)
+        length = max(
+            [signal.end_byte, (frame_def.payload_length or 0) if frame_def else 0, len(latest or b"")]
+            + [s.end_byte for s, _, _ in writes.values()])
+        payload = bytearray(latest or b"")
+        payload.extend(bytes(length - len(payload)))
+        for spec, raw, _ in writes.values():
+            encode_raw_into(payload, spec, raw)
+        return payload
+
+
+def _is_integer(signal) -> bool:
+    return not signal.data_type.startswith("float")
+
+
+def _value_range(signal) -> Tuple[float, float]:
+    """Engineering values the signal can carry, narrowed by its min / max."""
+    if _is_integer(signal):
+        width = signal.bit_length or 8 * signal.byte_length
+        raw = (-(1 << (width - 1)), (1 << (width - 1)) - 1) if signal.is_signed else (0, (1 << width) - 1)
+        lo, hi = sorted(r * signal.scale + signal.offset for r in raw)
+    else:
+        lo, hi = -1e18, 1e18
+    return (lo if signal.min_value is None else signal.min_value,
+            hi if signal.max_value is None else signal.max_value)
+
+
+def _decimals(signal) -> int:
+    """Decimals needed to enter every value the signal can carry."""
+    steps = [signal.scale, signal.offset] if _is_integer(signal) else [1e-6]
+    steps += [v for v in (signal.min_value, signal.max_value) if v is not None]
+    return min(12, max(0, *(-Decimal(repr(float(v))).normalize().as_tuple().exponent for v in steps)))

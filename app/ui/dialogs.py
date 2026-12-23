@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..decoder.types import SerialDefaults
+from .saved_settings import saved_int
 from .theming import apply_dialog_theme
 from ..serial_io.serial_worker import (
     POLL_PIPELINE_TX_GAP_FLOOR_MS,
@@ -235,7 +236,7 @@ class ConnectionDialog(QDialog):
                 self._port_combo.setCurrentIndex(i)
                 break
         cd = self._config_defaults
-        default_baud = str(s.value("conn/baud", str(cd.baud_rate or 115200)))
+        default_baud = str(saved_int(s, "conn/baud", cd.baud_rate or 115200))
         if self._baud_combo.findText(default_baud) == -1:
             self._baud_combo.addItem(default_baud)
         self._baud_combo.setCurrentText(default_baud)
@@ -245,12 +246,12 @@ class ConnectionDialog(QDialog):
 
         # TCP Settings
         self._tcp_host.setText(str(s.value("conn/tcp_host", "127.0.0.1")))
-        self._tcp_port.setValue(int(s.value("conn/tcp_port", 8000)))
+        self._tcp_port.setValue(saved_int(s, "conn/tcp_port", 8000))
 
         # UDP Settings
         self._udp_host.setText(str(s.value("conn/udp_host", "127.0.0.1")))
-        self._udp_port.setValue(int(s.value("conn/udp_port", 8000)))
-        self._udp_local_port.setValue(int(s.value("conn/udp_local_port", 0)))
+        self._udp_port.setValue(saved_int(s, "conn/udp_port", 8000))
+        self._udp_local_port.setValue(saved_int(s, "conn/udp_local_port", 0))
 
         # Common settings
         self._timeout_combo.setCurrentText(str(s.value("conn/timeout_ms", str(cd.timeout_ms))))
@@ -381,7 +382,7 @@ class PollingConfigDialog(QDialog):
 
         self._pipeline_depth = QSpinBox(self)
         self._pipeline_depth.setRange(1, 16)
-        self._pipeline_depth.setValue(int(settings.value("poll/pipeline_depth", 1)))
+        self._pipeline_depth.setValue(saved_int(settings, "poll/pipeline_depth", 1))
         self._pipeline_depth.setToolTip("Max number of in-flight poll requests.")
         self._pipeline_depth.setEnabled(self._pipeline_chk.isChecked())
         self._pipeline_chk.toggled.connect(self._pipeline_depth.setEnabled)
@@ -395,9 +396,9 @@ class PollingConfigDialog(QDialog):
         self._pipeline_gap_ms = QSpinBox(self)
         self._pipeline_gap_ms.setRange(0, 500)
         self._pipeline_gap_ms.setSuffix(" ms")
-        self._pipeline_gap_ms.setValue(int(settings.value(
-            "poll/pipeline_tx_gap_ms", POLL_PIPELINE_TX_GAP_FLOOR_MS
-        )))
+        self._pipeline_gap_ms.setValue(saved_int(
+            settings, "poll/pipeline_tx_gap_ms", POLL_PIPELINE_TX_GAP_FLOOR_MS
+        ))
         self._pipeline_gap_ms.setToolTip(
             "Minimum spacing between consecutive polls. Applies to both "
             "sequential and pipelined modes. 100 ms is the safe default; "

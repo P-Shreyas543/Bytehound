@@ -116,7 +116,7 @@ class TxPanelMixin:
 
             editor = QLineEdit(row_widget)
             if tx_field.default is not None:
-                val_str = f"{int(tx_field.default)}" if tx_field.is_boolean else f"{tx_field.default:g}"
+                val_str = f"{int(tx_field.default)}" if tx_field.is_boolean else f"{tx_field.default:.15g}"
                 editor.setText(val_str)
             else:
                 editor.setText("0")

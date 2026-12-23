@@ -1002,11 +1002,12 @@
         </table>
         <p>Each attempt is logged to the <strong>Activity Log</strong>
             (<code>[INFO] Auto-reconnect attempt N for COMx…</code>). On success the app resumes normally, resets the
-            counter, and logs <code>[INFO] Auto-reconnect successful!</code>. To cancel, click
-            <strong>Disconnect</strong> or disable the checkbox before the next attempt.</p>
+            counter, and logs <code>[INFO] Auto-reconnect successful!</code>. While it is
+            retrying, the Connect button reads <strong>Cancel Reconnect</strong>; click it to stop.</p>
         <div class="note">
-            Auto-reconnect does not re-start logging or Auto-Fetch automatically — it only re-opens the serial port. If
-            you need logging to resume, start it manually after the reconnect notification appears in the Activity Log.
+            A running log session stays open during the outage: the gap is recorded and logging continues in a new
+            segment after the reconnect. Auto-Fetch resumes too if it was on. Cancelling the reconnect ends the
+            session and saves it.
         </div>
 
         <h3 id="active-polling">Active Polling (Auto-Fetch)</h3>
