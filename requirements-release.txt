@@ -30,6 +30,7 @@ pytest-xdist==3.9.0
 python-dateutil==4.0.0
 pytz==2026.6
 pywin32-ctypes==0.2.3; sys_platform == "win32"
+PyYAML==6.0.5
 QtAwesome==1.4.2
 QtPy==2.4.3
 ruff==0.17.8

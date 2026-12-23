@@ -70,7 +70,7 @@ block_cipher = None
 
 datas = [('version.json', '.'), ('app/resources/*', 'app/resources/')]
 binaries = []
-hiddenimports = ['pyqtgraph', 'numpy', 'openpyxl', 'serial', 'pandas', 'qdarktheme']
+hiddenimports = ['pyqtgraph', 'numpy', 'openpyxl', 'serial', 'pandas', 'qdarktheme', 'yaml']
 
 # Collect every binary, data file, and submodule of PySide6 + shiboken6
 # so PySide6/__init__._additional_dll_directories() finds shiboken6 next to it.
