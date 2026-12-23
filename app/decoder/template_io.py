@@ -22,6 +22,10 @@ CONFIG_CSV_FILES = (
     "tx_command_fields.csv",
     "serial_defaults.csv",
     "polling_schedule.csv",
+    "sequence_counters.csv",
+    "value_rules.csv",
+    "derived.csv",
+    "logging.csv",
 )
 
 
@@ -96,6 +100,7 @@ def write_workbook_from_tables(tables: dict[str, pd.DataFrame], target_path: str
         readme.append(["• TxCommandFields: Dynamic parameters and input boxes attached to transmit commands."])
         readme.append(["• SerialDefaults: Default connection parameters (Baud rate, data bits, stop bits, parity)."])
         readme.append(["• PollingSchedule: Periodic command transmission intervals for query-response protocols."])
+        readme.append(["• SequenceCounters, ValueRules, Derived, Logging: Optional; see the user manual."])
         readme.append([])
         readme.append(["COMMON PROTOCOL CONFIGURATIONS:"])
         readme.append(["1. Generic Microcontroller Serial Framing (STM32, NXP, ESP32, Arduino):"])
@@ -113,7 +118,7 @@ def write_workbook_from_tables(tables: dict[str, pd.DataFrame], target_path: str
         readme.append(["• Hexadecimal numbers can be written as 0x1000 or 1000."])
         readme.append(["• Click dropdown arrows in constrained cells to pick valid options."])
         readme["A1"].font = Font(bold=True, size=14, color="1E88E5")
-        for r_idx in (3, 14, 21, 26):
+        for r_idx in (3, 15, 22, 27):
             readme[f"A{r_idx}"].font = Font(bold=True)
         readme.column_dimensions["A"].width = 110
 

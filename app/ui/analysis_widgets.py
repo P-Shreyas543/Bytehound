@@ -144,12 +144,12 @@ class CursorReadoutPanel(QGroupBox):
     # -- helpers -------------------------------------------------------------
     @staticmethod
     def _fmt_val(v: float) -> str:
-        """Format a value with 3 significant figures."""
+        """Format a value with 6 significant digits."""
         if not np.isfinite(v):
             return "—"
         if v == 0:
             return "0"
-        return f"{v:.4g}"
+        return f"{v:.6g}"
 
     @staticmethod
     def _strip_param_label(param: str) -> str:
@@ -425,12 +425,12 @@ class StatisticsPanel(QWidget):
 
     @staticmethod
     def _fmt(v: float) -> str:
-        """Format with 3 significant figures."""
+        """Format with 6 significant digits."""
         if not np.isfinite(v):
             return "—"
         if v == 0:
             return "0"
-        return f"{v:.3g}"
+        return f"{v:.6g}"
 
     def update_stats(self, rows: list[dict]):
         """``rows`` is a list of {curve, log_id, param, color, x, y, x_range}.

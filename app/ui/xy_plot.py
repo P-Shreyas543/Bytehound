@@ -32,6 +32,9 @@ _XY_SYMBOLS = [
 ]
 
 
+_MAX_POINTS = 100_000      # drawn per log
+
+
 class XYPlotWindow(QMainWindow):
     """Scatter / X-Y plot window for cross-parameter analysis."""
 
@@ -199,25 +202,32 @@ class XYPlotWindow(QMainWindow):
                 continue
             if x_param not in entry.columns or y_param not in entry.columns:
                 continue
-            x = entry.columns[x_param]
-            y = entry.columns[y_param]
+            if getattr(entry, "is_session", False):
+                rows = entry.rows([x_param, y_param])
+                x, y = rows[x_param], rows[y_param]
+            else:
+                x = entry.columns[x_param]
+                y = entry.columns[y_param]
             if len(x) != len(y) and len(x) > 0 and len(y) > 0:
                 # Resample y to match x's grid
                 grid_x = np.linspace(0, 1, len(x))
                 grid_y = np.linspace(0, 1, len(y))
                 y = np.interp(grid_x, grid_y, y)
-            mask = ~(np.isnan(x) | np.isnan(y))
+            mask = np.isfinite(x) & np.isfinite(y)
+            # Statistics use every row; the drawing at most _MAX_POINTS.
+            step = max(1, -(-int(mask.sum()) // _MAX_POINTS))
             pen = pg.mkPen(None) if filled else pg.mkPen(entry.color, width=1)
             brush = pg.mkBrush(entry.color) if filled else pg.mkBrush(None)
             scatter = pg.ScatterPlotItem(
-                x=x[mask], y=y[mask],
+                x=x[mask][::step], y=y[mask][::step],
                 pen=pen, brush=brush,
                 symbol=sym_str, size=size,
                 name=entry.name)
             self._plot.addItem(scatter)
             self._curves.append(scatter)
 
-            if self._regress_cb.isChecked() and len(x[mask]) > 1:
+            # A line needs two different X values.
+            if self._regress_cb.isChecked() and mask.any() and np.ptp(x[mask]) > 0:
                 # Linear regression
                 xm, ym = x[mask], y[mask]
                 poly = np.polyfit(xm, ym, 1)
@@ -229,12 +239,13 @@ class XYPlotWindow(QMainWindow):
                 ss_res = np.sum((ym - y_fit)**2)
                 r_squared = 1 - (ss_res / ss_tot) if ss_tot != 0 else 0
 
-                # Sort X for plotting a continuous line
+                # A straight line: its two ends are enough
                 sort_idx = np.argsort(xm)
                 reg_pen = pg.mkPen(entry.color, width=2, style=Qt.PenStyle.DashLine)
 
                 reg_name = f"{entry.name} fit (R²={r_squared:.3f})"
-                reg_line = pg.PlotDataItem(xm[sort_idx], y_fit[sort_idx], pen=reg_pen, name=reg_name)
+                ends = sort_idx[[0, -1]]
+                reg_line = pg.PlotDataItem(xm[ends], y_fit[ends], pen=reg_pen, name=reg_name)
                 self._plot.addItem(reg_line)
                 self._curves.append(reg_line)
 

@@ -1,6 +1,7 @@
 """Auto-extracted mixin."""
 
 from __future__ import annotations
+import re
 import time
 from datetime import datetime
 from collections import deque
@@ -18,6 +19,19 @@ CONSOLE_LINES_PER_SECOND = 400
 # the event loop for 0.1-1.5 s at 5,000 frames/s (tools/gui_latency_probe.py).
 # Display only: the session log is written on arrival, before this queue.
 FLUSH_BUDGET_S = 0.025
+# A fault that comes back within this time of its last report is not
+# reported again: a value that flickers must not flood the log.
+FAULT_REPEAT_S = 10.0
+
+_FAULT_WORDS = {"fault", "faults", "faulted", "faulty", "error", "errors"}
+_NOT_FAULT_WORDS = {"no", "non", "not", "without", "free", "clear", "cleared", "ok", "none"}
+
+
+def is_fault_label(label: str) -> bool:
+    """Whether an enum label or bit name says that something is wrong:
+    "Overvoltage Fault" and "CommError" do, "No Fault" and "Default" do not."""
+    words = {w.lower() for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", label)}
+    return bool(words & _FAULT_WORDS) and not words & _NOT_FAULT_WORDS
 
 
 class TelemetryPipelineMixin:
@@ -400,7 +414,12 @@ class TelemetryPipelineMixin:
 
     def _apply_decoded(self, decoded: DecodedFrame, rx_perf: Optional[float] = None) -> None:
         if decoded.error is not None:
-            self._console.appendPlainText(f"[decode] {decoded.error}")
+            # Once per connection for each frame ID: a device may send frames
+            # the configuration does not describe hundreds of times a second.
+            key = (decoded.frame_id, "undecodable", -1)
+            if key not in self._seen_decode_warnings:
+                self._seen_decode_warnings.add(key)
+                self._console.appendPlainText(f"[decode] {decoded.error} (reported once)")
             return
         for w in decoded.warnings:
             key = (w.frame_id, w.kind, w.offset if w.offset is not None else -1)
@@ -461,7 +480,7 @@ class TelemetryPipelineMixin:
                 if sig.enum_label:
                     is_fault = self._fault_str_cache.get(sig.enum_label)
                     if is_fault is None:
-                        is_fault = "fault" in sig.enum_label.lower() or "error" in sig.enum_label.lower()
+                        is_fault = is_fault_label(sig.enum_label)
                         self._fault_str_cache[sig.enum_label] = is_fault
                     if is_fault:
                         fault_detected = True
@@ -470,17 +489,19 @@ class TelemetryPipelineMixin:
                         if is_set:
                             is_fault = self._fault_str_cache.get(bit_name)
                             if is_fault is None:
-                                is_fault = "fault" in bit_name.lower() or "error" in bit_name.lower()
+                                is_fault = is_fault_label(bit_name)
                                 self._fault_str_cache[bit_name] = is_fault
                             if is_fault:
                                 fault_detected = True
                                 break
-                if fault_detected:
-                    key = (sig.frame_id, sig.signal_name)
-                    if not hasattr(self, "_seen_faults"):
-                        self._seen_faults = set()
-                    if key not in self._seen_faults:
-                        self._seen_faults.add(key)
+                key = (sig.frame_id, sig.signal_name)
+                if not fault_detected:
+                    self._seen_faults.discard(key)
+                elif key not in self._seen_faults:
+                    self._seen_faults.add(key)
+                    now = time.monotonic()
+                    if now - self._fault_reported_at.get(key, -FAULT_REPEAT_S) >= FAULT_REPEAT_S:
+                        self._fault_reported_at[key] = now
                         self._console.appendPlainText(f"[FAULT ALARM] {sig.signal_name}: {sig.display_value}")
                         self._log_activity(f"[ALARM] Fault detected on {sig.signal_name}: {sig.display_value}")
 

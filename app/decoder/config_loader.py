@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import difflib
 from pathlib import Path
+from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .types import (
@@ -1054,6 +1055,11 @@ def _parse_variables(
                             f"does not fit in {fmt} (bits 0..{8 * byte_length - 1})"
                         )
                 else:
+                    if explicit_bit_raw.strip():
+                        raise ConfigError(
+                            f"variables row {row_no}: {name!r} has a bit_index but no bit_length; "
+                            f"give the number of bits, or leave bit_index blank to use all of {fmt}"
+                        )
                     sig_bit_off = None
 
             signals.append(
@@ -1417,19 +1423,32 @@ def _parse_tx_commands(
     return commands
 
 
+_PARITIES = {"N", "E", "O", "M", "S", "NONE", "EVEN", "ODD", "MARK", "SPACE"}
+
+
 def _parse_serial_defaults(rows: List[Dict[str, str]]) -> SerialDefaults:
     non_blank = [r for r in rows if not _is_blank_row(r)]
     if not non_blank:
         return SerialDefaults()
     _optional_columns_ok(non_blank, _SERIAL_DEFAULTS_REQUIRED, "serial_defaults")
     row = non_blank[0]
-    return SerialDefaults(
+    defaults = SerialDefaults(
         baud_rate=_to_int(row.get("baud_rate", 115200), field_name="serial_defaults.baud_rate"),
         data_bits=_to_int(row.get("data_bits", 8), field_name="serial_defaults.data_bits"),
         stop_bits=_to_float(row.get("stop_bits", 1.0), 1.0, "serial_defaults.stop_bits"),
         parity=(row.get("parity", "N") or "N").strip().upper(),
         timeout_ms=_to_int(row.get("timeout_ms", 100), field_name="serial_defaults.timeout_ms"),
     )
+    for column, ok, expected in (
+        ("baud_rate", defaults.baud_rate > 0, "more than 0"),
+        ("data_bits", defaults.data_bits in (5, 6, 7, 8), "5, 6, 7 or 8"),
+        ("stop_bits", defaults.stop_bits in (1.0, 1.5, 2.0), "1, 1.5 or 2"),
+        ("parity", defaults.parity in _PARITIES, "N, E, O, M or S"),
+        ("timeout_ms", defaults.timeout_ms >= 0, "0 or more"),
+    ):
+        if not ok:
+            raise ConfigError(f"serial_defaults: {column} must be {expected} (got {getattr(defaults, column)!r})")
+    return replace(defaults, parity=defaults.parity[:1])
 
 
 def _parse_polling_schedules(rows: List[Dict[str, str]]) -> List[PollingScheduleSpec]:
@@ -1448,12 +1467,11 @@ def _parse_polling_schedules(rows: List[Dict[str, str]]) -> List[PollingSchedule
         if target_id in seen_ids:
             raise ConfigError(f"polling_schedule row {row_no}: duplicate polling schedule for ID 0x{target_id:X}")
         seen_ids.add(target_id)
-        schedules.append(
-            PollingScheduleSpec(
-                target_id=target_id,
-                interval_ms=_to_int(row["interval_ms"], field_name="polling_schedule.interval_ms"),
-                timeout_ms=_to_int(row["timeout_ms"], field_name="polling_schedule.timeout_ms"),
-                enabled=enabled,
-            )
-        )
+        times = {}
+        for column in ("interval_ms", "timeout_ms"):
+            times[column] = _to_int(row[column], field_name=f"polling_schedule.{column}")
+            if times[column] <= 0:
+                raise ConfigError(
+                    f"polling_schedule row {row_no}: {column} must be more than 0 (got {times[column]})")
+        schedules.append(PollingScheduleSpec(target_id=target_id, enabled=enabled, **times))
     return schedules

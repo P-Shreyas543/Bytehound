@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover
 from .plot_panel import (
     GAP_FACTOR,
     GAP_MIN_S,
+    LivePlotViewBox,
     PlotPanel,
     _PLOT_INITIAL_WINDOW_S,
     _TimeAxisItem,
@@ -212,10 +213,11 @@ class PlotOrchestrationMixin:
             if buf is None or len(buf) == 0:
                 continue
             _, ys = buf.arrays_since(t_min) if t_min is not None else buf.arrays()
+            ys = ys[np.isfinite(ys)]        # breaks (NaN), and Inf sent by the device
             if ys.size == 0:
                 continue
-            local_min = float(np.nanmin(ys))
-            local_max = float(np.nanmax(ys))
+            local_min = float(ys.min())
+            local_max = float(ys.max())
 
             unit = self._signal_unit_map.get(key, "").strip() if hasattr(self, "_signal_unit_map") else ""
             if panel.left_unit is None or unit == panel.left_unit:
@@ -415,6 +417,7 @@ class PlotOrchestrationMixin:
             pi = self._gl_widget.addPlot(
                 row=row_idx,
                 col=col_idx,
+                viewBox=LivePlotViewBox(),
                 axisItems={"bottom": time_axis},
             )
             pi.showGrid(x=True, y=True, alpha=0.15)
@@ -931,6 +934,8 @@ class PlotOrchestrationMixin:
         """
         if self._plot_range_changing or not getattr(self, "_initial_show_done", True):
             return
+        if getattr(vb, "following", False):
+            return
         self._plot_applied_x = None          # the view now differs from what Live last applied
         self._plot_range_changing = True
         try:
@@ -1102,7 +1107,7 @@ class PlotOrchestrationMixin:
                     continue
                 unit = self._signal_unit_map.get(key, "")
                 suffix = f" {unit}" if unit else ""
-                parts.append(f"{key[1]}={value:.2f}{suffix}")
+                parts.append(f"{key[1]}={value:.6g}{suffix}")
             except Exception:
                 continue
         return "  ·  ".join(parts)
@@ -1336,7 +1341,6 @@ class PlotOrchestrationMixin:
                     ax = pi.getAxis('right')
                     ax.linkToView(panel.right_vb)
                     panel.right_vb.setXLink(pi.getViewBox())
-                    panel.right_vb.sigXRangeChanged.connect(self._on_plot_range_changed)
                     panel.right_axis = ax
 
                     from .theming import resolve_theme

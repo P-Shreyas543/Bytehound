@@ -560,6 +560,25 @@ class SessionEntry:
     def apply(self, window) -> None:
         self.view = window
 
+    def rows(self, params, max_rows: int = 2_000_000) -> dict[str, np.ndarray]:
+        """Recorded rows of ``params`` in the current view, for anything that
+        pairs signals: the envelope drawn when zoomed out holds minima and
+        maxima, not values that occurred together. Above ``max_rows`` every
+        n-th row is used (math channels are then not available)."""
+        params = list(dict.fromkeys(params))
+        t0, t1 = self.view.t0, self.view.t1
+        total = self.source.rows_in(t0, t1)
+        if total <= max_rows:
+            w = self.load(params, t0, t1, 0)
+            return {p: w.y[p] for p in params}
+        step = -(-total // max_rows)
+        real = [p for p in params if p not in self.math]
+        parts = [self.source.window(real, max(t0, s.t0), min(t1, s.t1), level=0)
+                 for s in self.source.segments if s.t1 >= t0 and s.t0 <= t1]
+        out = {p: np.concatenate([w.y[p][::step] for w in parts]) for p in real}
+        size = next(iter(out.values())).size if out else 0
+        return {p: out.get(p, np.full(size, np.nan)) for p in params}
+
     def ensure(self, params) -> None:
         """Make sure ``params`` are in the current view (same range/level)."""
         missing = [p for p in params if p not in self.view.y]

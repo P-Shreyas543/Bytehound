@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QComboBox, QHeaderView
 )
 
-from ..decoder.config_loader import _read_excel_tables
+from ..decoder.canonical import KNOWN_COLUMNS, read_editable_tables
 from ..decoder.template_io import CONFIG_CSV_FILES, _sheet_name_from_csv
 from ..decoder.types import SUPPORTED_CRC_TYPES, SUPPORTED_FMT_TYPES, SUPPORTED_DATA_TYPES, ByteOrder, ParserType, ReadWrite
 from .theming import apply_dialog_theme
@@ -99,26 +99,31 @@ class ConfigEditorWindow(QMainWindow):
                         headers[name] = [h.strip() for h in header_row if h.strip()]
                 except Exception:
                     pass
+            headers.setdefault(name, list(KNOWN_COLUMNS.get(name, {})))
         return headers
 
     def _init_tabs(self):
-        default_headers = self._load_default_headers()
+        self._default_headers = self._load_default_headers()
         for csv_file in CONFIG_CSV_FILES:
             name = csv_file.replace(".csv", "")
-            table = QTableWidget()
-            table.horizontalHeader().setStretchLastSection(True)
-            table.setAlternatingRowColors(True)
-            table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-            table.installEventFilter(self)
-            table.itemChanged.connect(self._on_item_changed)
+            table = self._add_tab(name, _sheet_name_from_csv(csv_file))
+            self._set_columns(table, self._default_headers.get(name, []))
 
-            headers = default_headers.get(name, [])
-            if headers:
-                table.setColumnCount(len(headers))
-                table.setHorizontalHeaderLabels(headers)
+    def _add_tab(self, name: str, title: str) -> QTableWidget:
+        table = QTableWidget()
+        table.horizontalHeader().setStretchLastSection(True)
+        table.setAlternatingRowColors(True)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table.installEventFilter(self)
+        table.itemChanged.connect(self._on_item_changed)
+        self._tables[name] = table
+        self._tabs.addTab(table, title)
+        return table
 
-            self._tables[name] = table
-            self._tabs.addTab(table, _sheet_name_from_csv(csv_file))
+    @staticmethod
+    def _set_columns(table: QTableWidget, columns: List[str]) -> None:
+        table.setColumnCount(len(columns))
+        table.setHorizontalHeaderLabels(columns)
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.KeyPress and isinstance(obj, QTableWidget):
@@ -175,11 +180,9 @@ class ConfigEditorWindow(QMainWindow):
                 QMessageBox.Yes
             )
             if reply == QMessageBox.Yes:
-                if self.validate_data():
-                    self._on_validate_and_save()
-                    event.accept()
-                else:
-                    event.ignore()
+                # Still dirty: invalid, cancelled, or the save failed.
+                self._on_validate_and_save()
+                event.setAccepted(not self._is_dirty)
             elif reply == QMessageBox.No:
                 event.accept()
             else:
@@ -187,13 +190,10 @@ class ConfigEditorWindow(QMainWindow):
         else:
             event.accept()
 
-    def set_active_config_path(self, path: Path):
+    def set_active_config_path(self, path: Optional[Path]):
         self._active_config_path = Path(path) if path else None
         self._update_title()
-        if self._active_config_path:
-            self.save_active_btn.setEnabled(True)
-        else:
-            self.save_active_btn.setEnabled(False)
+        self.save_active_btn.setEnabled(self._active_config_path is not None)
 
     def _add_row(self):
         current_table = self._tabs.currentWidget()
@@ -295,18 +295,14 @@ class ConfigEditorWindow(QMainWindow):
                     if isinstance(combo, QComboBox):
                         current_text = combo.currentText()
                         combo.blockSignals(True)
-                        combo.clear()
-                        combo.addItems([""] + items)
-                        combo.setCurrentText(current_text)
+                        self._fill_combo(combo, items, current_text)
                         combo.blockSignals(False)
                 else:
                     combo = QComboBox()
                     if is_editable:
                         combo.setEditable(True)
-                    combo.addItems([""] + items)
                     item = table.item(row, col)
-                    current_text = item.text() if item else ""
-                    combo.setCurrentText(current_text)
+                    self._fill_combo(combo, items, item.text() if item else "")
 
                     def make_on_change(combo_widget=combo, table_widget=table):
                         def on_change(text):
@@ -323,6 +319,17 @@ class ConfigEditorWindow(QMainWindow):
 
                     combo.currentTextChanged.connect(make_on_change(combo, table))
                     table.setCellWidget(row, col, combo)
+
+    @staticmethod
+    def _fill_combo(combo: QComboBox, items: List[str], text: str) -> None:
+        """Offer ``items`` and show ``text``. A value written differently in
+        the file ("true", "UINT8", "Big") is offered too: it would otherwise
+        turn into an empty cell, and be saved as one."""
+        combo.clear()
+        combo.addItems([""] + items)
+        if text and text not in items:
+            combo.addItem(text)
+        combo.setCurrentIndex(combo.findText(text, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchCaseSensitive))
 
     def _get_cell_value(self, table: QTableWidget, r: int, c: int) -> str:
         widget = table.cellWidget(r, c)
@@ -412,52 +419,52 @@ class ConfigEditorWindow(QMainWindow):
                 self._apply_dropdowns(table, r, refresh_only=True)
 
     def _load_config(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open Config", "", "Config Files (*.json *.xlsx *.csv);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Config", "", "Config Files (*.json *.xlsx *.xlsm *.csv *.yaml *.yml);;All Files (*)")
         if not path:
             return
 
         try:
-            path_obj = Path(path)
-            if path_obj.suffix.lower() == ".json":
-                with path_obj.open("r", encoding="utf-8") as fp:
-                    data = json.load(fp)
-            elif path_obj.suffix.lower() in {".xlsx", ".xlsm"}:
-                data = _read_excel_tables(path_obj)
-            elif path_obj.suffix.lower() == ".csv":
-                from ..decoder.config_loader import _read_csv_tables
-                path_obj = path_obj.parent
-                data = _read_csv_tables(path_obj)
-            elif path_obj.is_dir():
-                from ..decoder.config_loader import _read_csv_tables
-                data = _read_csv_tables(path_obj)
-            else:
-                QMessageBox.warning(self, "Error", "Unsupported file type. Please select a JSON, Excel, or CSV file.")
-                return
-
-            self.set_active_config_path(path_obj)
-            self.load_data(data)
-            self._mark_clean()
+            self.open_path(Path(path))
         except Exception as e:
             QMessageBox.critical(self, "Error loading config", str(e))
 
+    def open_path(self, path: Path) -> None:
+        """Edit the configuration at ``path``: a file, or a folder of CSV
+        files (any one of them stands for the folder)."""
+        path = Path(path)
+        if path.suffix.lower() == ".csv":
+            path = path.parent
+        self.load_data(read_editable_tables(path))
+        # YAML can be read but not written: saving asks for a new file.
+        self.set_active_config_path(None if path.suffix.lower() in {".yaml", ".yml"} else path)
+
     def load_data(self, data: Dict[str, List[Dict[str, str]]]):
-        for _name, table in self._tables.items():
+        for name in [n for n in self._tables if n not in self._default_headers]:
+            table = self._tables.pop(name)
+            self._tabs.removeTab(self._tabs.indexOf(table))
+            table.deleteLater()
+        for name, table in self._tables.items():
             table.setRowCount(0)
+            self._set_columns(table, self._default_headers[name])
 
         for name, rows in data.items():
-            if name in self._tables and rows:
-                table = self._tables[name]
-                columns = list(rows[0].keys())
-                table.setColumnCount(len(columns))
-                table.setHorizontalHeaderLabels(columns)
-                table.setRowCount(len(rows))
-
-                for row_idx, row_dict in enumerate(rows):
-                    for col_idx, col_name in enumerate(columns):
-                        val = str(row_dict.get(col_name, ""))
-                        table.setItem(row_idx, col_idx, QTableWidgetItem(val))
-                    self._apply_dropdowns(table, row_idx)
-                table.resizeColumnsToContents()
+            if not rows:
+                continue
+            # Sheets the app does not use (notes, a change log) get a tab
+            # too: saving writes every tab, and must not lose them.
+            table = self._tables.get(name)
+            if table is None:
+                table = self._add_tab(name, name)
+            columns = list(dict.fromkeys(col for row in rows for col in row))
+            self._set_columns(table, columns)
+            table.setRowCount(len(rows))
+            for row_idx, row_dict in enumerate(rows):
+                for col_idx, col_name in enumerate(columns):
+                    value = row_dict.get(col_name)
+                    table.setItem(row_idx, col_idx, QTableWidgetItem("" if value is None else str(value)))
+                self._apply_dropdowns(table, row_idx)
+            table.resizeColumnsToContents()
         self._mark_clean()
 
     def get_data(self) -> Dict[str, List[Dict[str, str]]]:

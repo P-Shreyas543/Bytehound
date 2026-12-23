@@ -301,6 +301,18 @@ def _all_tables(doc: Dict[str, Any]) -> Dict[str, List[Dict[str, str]]]:
     return tables
 
 
+def read_editable_tables(path: str | Path) -> Dict[str, List[Dict[str, str]]]:
+    """Every table of a configuration in any supported format, the ones the
+    loader ignores included, so that an editor can write all of them back."""
+    from .config_loader import read_source_tables
+    path = Path(path)
+    if path.is_file() and path.suffix.lower() == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if is_canonical(data):
+            return _all_tables(migrate(data))
+    return read_source_tables(path)[0]
+
+
 def _columns(rows: List[Dict[str, str]]) -> List[str]:
     cols: List[str] = []
     for r in rows:
@@ -312,16 +324,26 @@ def _columns(rows: List[Dict[str, str]]) -> List[str]:
 
 def export_csv_dir(doc: Dict[str, Any], directory: str | Path) -> List[Path]:
     """One ``<table>.csv`` per table (unknown sheets included), each written
-    atomically. Returns the files written."""
+    atomically. A table that already has a file there, under any name the
+    loader accepts, keeps it; the file of a table that is now empty is
+    reduced to its header, or its old rows would come back on the next load.
+    Returns the files written."""
     import csv
+
+    from .config_loader import _normalize_table_name
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    existing = {_normalize_table_name(f.stem): f for f in sorted(directory.glob("*.csv"))}
+    tables = _all_tables(doc)
+    for name in existing:
+        if name in KNOWN_COLUMNS:
+            tables.setdefault(name, [])
     written = []
-    for name, rows in _all_tables(doc).items():
-        if not rows and name != "variables":
+    for name, rows in tables.items():
+        if not rows and name != "variables" and name not in existing:
             continue
-        cols = _columns(rows) or _EMPTY_TABLE_HEADER.get(name, [])
-        target = directory / f"{name}.csv"
+        cols = _columns(rows) or _EMPTY_TABLE_HEADER.get(name) or list(KNOWN_COLUMNS.get(name, {}))
+        target = existing.get(name, directory / f"{name}.csv")
         tmp = target.with_name(target.name + ".partial")
         with tmp.open("w", encoding="utf-8", newline="") as fp:
             w = csv.DictWriter(fp, fieldnames=cols)

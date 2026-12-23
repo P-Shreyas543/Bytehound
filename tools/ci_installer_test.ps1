@@ -7,7 +7,10 @@ $app = Join-Path $env:RUNNER_TEMP 'My Tools\Bytehound'
 
 function Install([string[]]$extra) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER') + $extra
-    $p = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -Wait
+    # Not -Wait: it also waits for the app that Setup starts after an update.
+    $p = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru
+    $null = $p.Handle          # keeps ExitCode readable
+    if (-not $p.WaitForExit(300000)) { throw 'Setup did not finish within 5 minutes' }
     if ($p.ExitCode -ne 0) { throw "Setup failed with exit code $($p.ExitCode)" }
 }
 function Assert([bool]$ok, [string]$what) {

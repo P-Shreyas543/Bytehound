@@ -16,6 +16,8 @@ def build_waveshare_can_packet(protocol: ProtocolConfig, frame_id: int, payload:
     dlc = len(payload)
     if dlc > 8:
         raise ValueError(f"Waveshare CAN payload must be <= 8 bytes (got {dlc})")
+    if not 0 <= frame_id <= 0x1FFFFFFF:
+        raise ValueError(f"CAN ID 0x{frame_id:X} is above the 29-bit limit 0x1FFFFFFF")
 
     is_fixed = (
         protocol.waveshare_fixed_20_bytes

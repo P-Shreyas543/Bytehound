@@ -70,7 +70,7 @@ A core tenet: **no variables or frame structures are hard-coded**. Everything is
   - `signal_name`: Variable name (e.g. `Battery_Voltage`, `Temperature`).
   - `start_byte`: Zero-indexed byte offset inside the payload (or left empty for auto-packing).
   - `data_type`: Type (`uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32`, `float64`, `boolean`).
-  - `byte_order`: `little_endian` (`le`) or `big_endian` (`be`).
+  - `byte_order`: `little` or `big`.
   - `scale` & `offset`: Multiplier and additive offset (Engineering value = `raw * scale + offset`).
   - `unit`: Display unit (e.g. `V`, `A`, `°C`, `RPM`).
   - `count` *(optional)*: Number of elements if this variable is an array.

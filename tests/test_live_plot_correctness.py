@@ -201,4 +201,9 @@ def test_hover_readout_shows_no_value_inside_a_gap(win):
     for t in (gap_x, 1.0, 2.6, 4.9):                     # anywhere inside the 0.2 .. 5.0 gap
         text = win._plot_readout_text(win._plot_panels[0], t)
         assert "Pack Voltage=–" in text and "nan" not in text.lower(), t
-    assert "Pack Voltage=4.00" in win._plot_readout_text(win._plot_panels[0], 5.0)
+    assert "Pack Voltage=4" in win._plot_readout_text(win._plot_panels[0], 5.0)
+    # Millivolts of a value in volts must be readable.
+    buf = win._plot_history[win._plot_panels[0].assigned_keys[0]]
+    buf.append(buf.last_x() + 0.1, 3.312)
+    win._hover_cache.clear()
+    assert "Pack Voltage=3.312" in win._plot_readout_text(win._plot_panels[0], buf.last_x())
