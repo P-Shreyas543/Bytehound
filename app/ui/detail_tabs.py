@@ -52,7 +52,10 @@ class DetailTabsMixin:
                 row = self._bitfield_row_index.get("\x1f".join(key))
                 if row is not None:
                     self._bitfield_table.setRowHidden(row, not bf_row_visible)
-        if en_visible and signal.enum_label:
+        # A value without a label still updates a row that is already shown:
+        # it would otherwise keep the previous state's name.
+        if en_visible and (signal.enum_label or (
+                signal.status == "ok" and f"0x{signal.frame_id:04X}\x1f{signal.signal_name}" in self._enum_row_index)):
             group = self._signal_group_map.get((signal.frame_id, signal.signal_name), "")
             en_selected = (
                 self._enum_group_combo.selected_groups()
@@ -68,7 +71,7 @@ class DetailTabsMixin:
                     f"0x{signal.frame_id:04X}",
                     signal.signal_name,
                     "" if signal.raw_value is None else str(signal.raw_value),
-                    signal.enum_label,
+                    signal.enum_label or "(no label)",
                 ],
                 last_values=self._enum_last_values,
             )

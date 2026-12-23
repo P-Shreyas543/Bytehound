@@ -1002,11 +1002,12 @@
         </table>
         <p>Each attempt is logged to the <strong>Activity Log</strong>
             (<code>[INFO] Auto-reconnect attempt N for COMx…</code>). On success the app resumes normally, resets the
-            counter, and logs <code>[INFO] Auto-reconnect successful!</code>. To cancel, click
-            <strong>Disconnect</strong> or disable the checkbox before the next attempt.</p>
+            counter, and logs <code>[INFO] Auto-reconnect successful!</code>. While it is
+            retrying, the Connect button reads <strong>Cancel Reconnect</strong>; click it to stop.</p>
         <div class="note">
-            Auto-reconnect does not re-start logging or Auto-Fetch automatically — it only re-opens the serial port. If
-            you need logging to resume, start it manually after the reconnect notification appears in the Activity Log.
+            A running log session stays open during the outage: the gap is recorded and logging continues in a new
+            segment after the reconnect. Auto-Fetch resumes too if it was on. Cancelling the reconnect ends the
+            session and saves it.
         </div>
 
         <h3 id="active-polling">Active Polling (Auto-Fetch)</h3>
@@ -2538,7 +2539,7 @@ python tools/merge_session.py &lt;session_folder&gt; --out D:\exports     # cust
             configuration is valid it prints a summary, the configuration's <strong>fingerprint</strong> and any
             <strong>warnings</strong>, and exits with code <code>0</code>. If there are errors, it prints each one
             with where it is and exits with code <code>1</code>, failing a build pipeline instantly.</p>
-        <pre>OK: Config Blue01_M_CAN_4836.xlsx is valid.
+        <pre>OK: Config my_battery.xlsx is valid.
 Loaded 39 signals across 13 frames.
 Fingerprint (SHA-256): 2c9ce7c72d9988c3df50d307f3d51772e6595f23e748ee703f9d321ae3216e2b
 WARNING: frame 0x1F0 / Balancing_Status: bytes 2..3 lie beyond the frame's payload_length 3: ...</pre>
@@ -3752,7 +3753,7 @@ Set Voltage Limit | Voltage Limit (V)  | uint16    | little     | 0.01  | 0     
             </tr>
         </table>
         <div class="note">
-            <strong>Older Ather workbooks.</strong> Earlier versions applied this rule automatically to the
+            <strong>Older workbooks.</strong> Earlier versions applied this rule automatically to the
             <code>Drive_Mode</code> and <code>Key_Switch</code> signals of frame <code>0x101</code> in every
             configuration. A workbook without a ValueRules sheet still decodes exactly the same: Bytehound adds the
             equivalent rules (<code>Drive_Mode</code>: byte 0 = 7; <code>Key_Switch</code>: byte 0 = 6 or 7), and the

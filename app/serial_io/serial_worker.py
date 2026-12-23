@@ -45,6 +45,16 @@ from ..serial_logging.raw_capture import RX, TX, RawCapture
 _LOG = logging.getLogger("bytehound.serial_io.worker")
 
 
+def _write_timeout_s(baud_rate: int) -> float:
+    """Time to allow one write: a 1 KiB frame at this baud rate, with margin.
+
+    Some USB-serial drivers complete a write only once it is on the wire, so
+    a fixed short limit turns every long frame at 9600 baud into a failure.
+    Capped below the 2 s that close() waits for the thread.
+    """
+    return min(1.5, max(0.2, 1.5 * 1024 * 11 / max(1, baud_rate)))
+
+
 def list_available_ports() -> List[str]:
     """Return a list of available serial COM port device names."""
     try:
@@ -522,6 +532,7 @@ class PollingWorker(QThread):
 
         self._serial: serial.Serial | None = None
         self._stop_event = threading.Event()          # thread-safe shutdown flag
+        self._write_timeout_warned = float("-inf")
         self._polling_global_enabled = False
         self._last_tx_time: float = 0.0
         self._flush_rx_before_polling = False
@@ -692,7 +703,7 @@ class PollingWorker(QThread):
                 # _stop_event. The user's protocol timeout is enforced logically.
                 # Prevents main-thread close() from crashing if protocol timeout > 2s.
                 timeout=0.05,
-                write_timeout=0.05,
+                write_timeout=_write_timeout_s(self.settings.baud_rate),
             )
             try:
                 self._serial.set_buffer_size(rx_size=RX_DRIVER_BUFFER, tx_size=65536)
@@ -1415,31 +1426,37 @@ class PollingWorker(QThread):
                                     sleep_s = 0.02
                 time.sleep(sleep_s)
 
-            except (serial.SerialException, OSError) as exc:
-                if self._is_disconnect_error(exc) or isinstance(exc, OSError):
-                    # Physical unplug — clean up and notify the UI.
-                    try:
-                        if self._serial is not None:
-                            self._serial.close()
-                            self._serial = None
-                    except Exception:
-                        _LOG.warning(
-                            "Serial close during disconnect handling failed",
-                            exc_info=True,
-                        )
-                    self._flush_batch()
-                    self.connection_lost.emit()
-                    return  # exit the run loop gracefully
-                else:
-                    # Other serial error — report once and keep running. The
-                    # original code killed the thread on any non-disconnect
-                    # SerialException, which meant a single transient I/O
-                    # blip stopped polling forever until the user manually
-                    # reconnected. Stay alive; let the watchdog or the user
-                    # diagnose if it persists.
-                    self.warning_occurred.emit(f"Transient serial error: {exc}")
-                    time.sleep(0.05)
-                    continue
+            except serial.SerialTimeoutException:
+                # The port is fine but did not take the frame in time (device
+                # holds CTS / XOFF, or a slow driver). Reception continues.
+                now = time.monotonic()
+                if now - self._write_timeout_warned >= 5.0:
+                    self._write_timeout_warned = now
+                    self.warning_occurred.emit(
+                        "Frame not sent: the port did not accept it in time (check flow control and wiring)."
+                    )
+                time.sleep(0.05)
+                continue
+
+            except (serial.SerialException, OSError):
+                if self._stop_event.is_set():
+                    # close() pulled the handle from under a read: that is
+                    # the user disconnecting, not a device being unplugged.
+                    break
+                # Anything else the port raises means it is gone.
+                _LOG.info("Serial connection lost", exc_info=True)
+                try:
+                    if self._serial is not None:
+                        self._serial.close()
+                        self._serial = None
+                except Exception:
+                    _LOG.warning(
+                        "Serial close during disconnect handling failed",
+                        exc_info=True,
+                    )
+                self._flush_batch()
+                self.connection_lost.emit()
+                return  # exit the run loop gracefully
 
             except Exception as exc:
                 if self._stop_event.is_set():

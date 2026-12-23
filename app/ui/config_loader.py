@@ -42,6 +42,7 @@ def config_history_dir() -> Path:
     base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     return Path(base or Path.home() / ".bytehound") / "config_history"
 from ..protocol.packet_parser import create_parser
+from .saved_settings import saved_str_list
 
 
 def format_display_data_type(data_type: str, byte_length: int, is_boolean: bool = False) -> str:
@@ -262,7 +263,7 @@ class ConfigLoaderMixin:
             else:
                 self._log_activity("[WARN] Reconnect with the new configuration failed; retrying")
                 self._reconnect_attempts = 0
-                self._reconnect_timer.start(1000)
+                self._schedule_reconnect(1000)
 
     def _on_restore_config(self) -> None:
         """File > Restore Previous Configuration... (rollback, Part C4)."""
@@ -304,8 +305,8 @@ class ConfigLoaderMixin:
         self._reset_session_clock()
         self._apply_plot_time_mode(self._plot_time_mode, persist=False)
         self._plot_history.clear()
-        if hasattr(self, "_tx_frame_payload_cache"):
-            self._tx_frame_payload_cache.clear()
+        if hasattr(self, "_editor_recent_writes"):
+            self._editor_recent_writes.clear()
         if hasattr(self, "_latest_payload_by_frame"):
             self._latest_payload_by_frame.clear()
         self._seen_decode_warnings.clear()
@@ -437,10 +438,7 @@ class ConfigLoaderMixin:
         self._import_config_interactive(Path(path_text))
 
     def _recent_paths(self) -> list[str]:
-        value = self._settings.value("recent_configs", [])
-        if isinstance(value, str):
-            return [value]
-        return [str(item) for item in value if str(item)]
+        return saved_str_list(self._settings, "recent_configs")
 
     def _remember_config(self, path: Path | str | dict) -> None:
         if isinstance(path, dict):

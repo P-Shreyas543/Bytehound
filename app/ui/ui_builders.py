@@ -532,9 +532,6 @@ class UIBuildersMixin:
         self.tabifyDockWidget(self._console_dock, self._activity_dock)
         self._activity_dock.raise_()
 
-        # NOTE: splitDockWidget is deferred to showEvent — Qt ignores it
-        # during __init__ before the window geometry is finalised.
-
 
         for dock in (
             self._plot_dock,
@@ -710,8 +707,8 @@ class UIBuildersMixin:
         controls.addWidget(QLabel("Layout:"))
         self._layout_combo = QComboBox(outer)
         self._layout_combo.addItems(list(GRID_LAYOUTS.keys()))
-        saved_layout = str(self._settings.value("plot/layout", "2×1")).lower().replace("x", "×")
-        self._layout_combo.setCurrentText(saved_layout if saved_layout in GRID_LAYOUTS else "2×1")
+        saved_layout = str(self._settings.value("plot/layout", "1×1")).lower().replace("x", "×")
+        self._layout_combo.setCurrentText(saved_layout if saved_layout in GRID_LAYOUTS else "1×1")
         self._layout_combo.currentTextChanged.connect(self._on_layout_changed)
         controls.addWidget(self._layout_combo)
 

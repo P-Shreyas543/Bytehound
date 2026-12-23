@@ -74,6 +74,9 @@ MinVersion                = 10.0
 CloseApplications         = yes
 RestartApplications       = no
 ChangesAssociations       = no
+; Up to v1.2.6 the uninstall log says "delete all of {app}". Appending to that
+; log would keep the instruction after an update, so start a new one.
+UninstallLogMode          = overwrite
 
 ; ── Code signing (opt-in) ───────────────────────────────────────────────────
 ; Build signed: invoke ISCC with /dSIGN and /Ssigntool="<full signtool cmd> $f"
@@ -125,9 +128,18 @@ Filename: "{app}\{#MyAppExe}"; \
           Description: "Launch {#MyAppName} now"; \
           Flags: nowait postinstall skipifsilent unchecked
 
+; The in-app updater installs with /SILENT /RELAUNCH=1 and promises a restart
+Filename: "{app}\{#MyAppExe}"; \
+          Flags: nowait skipifnotsilent runasoriginaluser; Check: RelaunchRequested
+
+[InstallDelete]
+; An update replaces the program files: no stale libraries from the old version
+Type: filesandordirs; Name: "{app}\_internal"
+
 [UninstallDelete]
-; Remove entire install directory on uninstall
-Type: filesandordirs; Name: "{app}"
+; Program files only. Never "{app}" itself: the user chooses that folder, and
+; it may hold their own configs and logs.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Code]
 // ---------------------------------------------------------------------------
@@ -235,63 +247,37 @@ begin
   end;
 end;
 
-// ---------------------------------------------------------------------------
-// Auto-uninstall the previous version before laying down new files. The
-// auto-updater invokes us with /SILENT, and the new exe needs a clean {app}
-// to avoid stale files mixing with the new bundle.
-//
-// Inno Setup's uninstaller normally copies itself to %TEMP% and forks — the
-// original process exits immediately and our Exec() call returns long before
-// the uninstall finishes, racing the [Files] copy. The undocumented `/_?=`
-// parameter forces the uninstaller to run in place (no temp copy, no fork),
-// so ewWaitUntilTerminated actually waits.
-// ---------------------------------------------------------------------------
-function GetUninstallString(): String;
-var
-  RegPath: String;
-  Value: String;
+// /RELAUNCH=1 is passed by the in-app updater (app/ui/updater.py).
+function RelaunchRequested(): Boolean;
 begin
-  RegPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1';
-  Value := '';
-  // Explicit hive order: 64-bit HKLM (admin install on 64-bit OS) -> 32-bit
-  // HKLM (legacy / non-x64 installs) -> HKCU (per-user install). Spelling out
-  // HKLM64/HKLM32 instead of the implicit HKLM means the lookup keeps working
-  // even if ArchitecturesInstallIn64BitMode is changed later.
-  if not RegQueryStringValue(HKLM64, RegPath, 'UninstallString', Value) then
-    if not RegQueryStringValue(HKLM32, RegPath, 'UninstallString', Value) then
-      RegQueryStringValue(HKCU, RegPath, 'UninstallString', Value);
-  Result := Value;
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
-procedure UninstallPreviousVersion();
+// ---------------------------------------------------------------------------
+// An update installs over the previous version ([InstallDelete] clears the old
+// program files). Only when the user moves from a per-user to a machine-wide
+// install is the old copy in another folder, and has to be uninstalled.
+// ---------------------------------------------------------------------------
+procedure UninstallPerUserCopy();
 var
-  CmdLine: String;
-  Params: String;
+  RegPath, CmdLine: String;
   ResultCode: Integer;
 begin
-  CmdLine := GetUninstallString();
-  if CmdLine = '' then
+  if not IsAdminInstallMode() then
+    Exit;
+  RegPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1';
+  if not RegQueryStringValue(HKCU, RegPath, 'UninstallString', CmdLine) then
     Exit;
   CmdLine := RemoveQuotes(CmdLine);
-  // /_?= must be last and must point at the uninstaller's directory so the
-  // uninstaller runs in-place and Exec() blocks until it truly finishes.
-  // The path MUST be quoted, otherwise spaces will break the uninstaller's
-  // command-line parsing, causing it to fork to %TEMP% and break the blocking wait.
-  Params := '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /_?="' + ExtractFilePath(CmdLine) + '"';
-  // We never abort on failure here — a partial upgrade is better than a hard
-  // stop in the middle of an auto-update. Log so the failure shows up in the
-  // Inno Setup log (find it under %TEMP%\Setup Log*.txt).
-  if not Exec(CmdLine, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log('UninstallPreviousVersion: failed to launch old uninstaller at ' + CmdLine)
+  // Not fatal: the new version works even if the old copy stays behind.
+  if not Exec(CmdLine, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('UninstallPerUserCopy: could not start ' + CmdLine)
   else if ResultCode <> 0 then
-    Log('UninstallPreviousVersion: old uninstaller exited with code ' + IntToStr(ResultCode));
+    Log('UninstallPerUserCopy: exit code ' + IntToStr(ResultCode));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
-  begin
-    WizardForm.StatusLabel.Caption := 'Removing previous version...';
-    UninstallPreviousVersion();
-  end;
+    UninstallPerUserCopy();
 end;

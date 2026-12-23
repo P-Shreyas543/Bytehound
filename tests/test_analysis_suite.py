@@ -683,3 +683,31 @@ def test_csv_export_thread_cancellation(tmp_path):
 
 
 
+
+
+def test_csv_export_keeps_more_than_six_digits(tmp_path):
+    from app.ui.analysis_suite import CSVExportThread
+    out = tmp_path / "digits.csv"
+    x = np.array([0.0, 1.0])
+    thread = CSVExportThread(str(out), [dict(curve="Odometer", x=x, y=np.array([1234567.25, 16777217.0]),
+                                             x_range=None)], rate=1)
+    thread.run()
+    assert [line.split(",")[1] for line in out.read_text().split()[1:]] == ["1234567.25", "16777217"]
+
+
+def test_image_export_to_an_unwritable_place_is_an_error(tmp_path):
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QApplication
+    from app.ui.analysis_suite import PlotImageExportThread
+    _app = QApplication.instance() or QApplication([])
+    img = QImage(20, 20, QImage.Format.Format_ARGB32)
+    for mode, name in (("PNG", "x.png"), ("PDF", "x.pdf")):
+        ok, errors = [], []
+        thread = PlotImageExportThread(str(tmp_path / "missing" / name), mode, [img], "#ffffff")
+        thread.sigFinished.connect(ok.append)
+        thread.sigError.connect(errors.append)
+        thread.run()
+        assert ok == [] and len(errors) == 1, mode
+    good = tmp_path / "good.pdf"
+    PlotImageExportThread(str(good), "PDF", [img], "#ffffff").run()
+    assert good.read_bytes().startswith(b"%PDF")

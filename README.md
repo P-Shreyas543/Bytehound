@@ -2,18 +2,18 @@
 
 Python desktop tool for framed serial data logging, decoding, TX command building, and live visualization. Driven entirely by user-editable CSV/Excel configuration — no hard-coded frame layouts.
 
-**Key capabilities:** framed UART and Modbus RTU parsing · SLIP / HDLC / COBS byte-stuffing · live multi-grid oscilloscope plot · offline Analysis Suite with multi-run overlay · TX Commands and Parameter Editor · auto-reconnect with exponential backoff · config validator CLI · one-click installer.
+**Key capabilities:** framed UART and Waveshare USB-CAN parsing · SLIP / HDLC / COBS byte-stuffing · live multi-grid oscilloscope plot · offline Analysis Suite with multi-run overlay · TX Commands and Parameter Editor · auto-reconnect with exponential backoff · config validator CLI · one-click installer.
 
 ## Requirements
 
-- **Python:** 3.10 – 3.12 (matches PySide6 6.11 wheels).
+- **Python:** 3.10 or 3.11 (`pyqtdarktheme` does not support 3.12). Releases are built with 3.11.
 - **Platforms:** developed and tested on Windows 10/11. The core (decoder, protocol, serial worker, logging) is platform-portable; the title-bar theming and installer are Windows-specific.
 - **Hardware:** any serial device matching a user-defined frame protocol. The MCU sketch in [`MCU_BMS_Simulator/`](firmware/MCU_BMS_Simulator/) is the reference fixture.
 
 ## Run
 
 ```powershell
-pip install -r requirements.txt
+pip install -r requirements.txt          # or requirements-release.txt for the exact release versions
 python -m app.main
 ```
 
@@ -31,7 +31,7 @@ A config is split across several sheets / CSV files:
 
 | Sheet / file | Purpose |
 |---|---|
-| `protocol`            | Wire framing: header, frame-id size, length size, CRC type, footer, parser type (`framed` or `modbus_rtu`). |
+| `protocol`            | Wire framing: header, frame-id size, length size, CRC type, footer, parser type (`framed`, `waveshare_can_variable_length` or `waveshare_can_20_bytes`). |
 | `frames`              | Frame ID → frame name + payload length. |
 | `variables`           | One row per decoded signal: byte offset, length, type, scale, offset, unit, group. |
 | `bitfields`           | Named bit positions inside a `uint*` signal. |
@@ -49,8 +49,8 @@ Full schema reference: [instruction.md](Documentation/instruction.md) (`§3 Conf
 
 Workbooks, CSV sets and DBC files that describe real devices are kept in
 `configs/` at the repository root. The folder is **git-ignored**: device and
-customer configurations are never committed. Keep your own copy there (the
-release build copies the Ather preset from it when present). The product's
+customer configurations are never committed and never packed into a release.
+Keep your own copy there. The product's
 built-in template (`app/resources/config_template`) and the test fixtures
 (`tests/fixtures`) are tracked.
 
@@ -61,7 +61,7 @@ built-in template (`app/resources/config_template`) and the test fixtures
 | `app/` | Application source (`decoder/`, `protocol/`, `serial_io/`, `serial_logging/`, `ui/`, `resources/`) |
 | `tests/` | Automated test suite (`pytest`) and fixtures |
 | `tools/` | Developer tools: HIL rigs (`hil/`), hardware smoke scripts (`smoke/`), probes, generators |
-| `firmware/` | Device simulators: NUCLEO-G474RE, Arduino (`MCU_BMS_Simulator`, `MCU_BMS_SLIP`), S32K312 |
+| `firmware/` | Device simulators: NUCLEO-G474RE, Arduino (`MCU_BMS_Simulator`, `MCU_BMS_SLIP`), S32K312 (needs NXP's `S32K312.h`, see its `description.txt`) |
 | `Documentation/` | Specs, design notes, tracker (`Plane.md`), schema reference (`instruction.md`), validation plans |
 | `scripts/` | Lint and performance helper scripts |
 | `branding/` | Logos and icons |
@@ -71,6 +71,7 @@ built-in template (`app/resources/config_template`) and the test fixtures
 ## Test
 
 ```powershell
+pip install -r requirements-dev.txt
 pytest -q                 # full suite
 pytest -q -m unit         # one level: unit | integration | system | acceptance
 ```

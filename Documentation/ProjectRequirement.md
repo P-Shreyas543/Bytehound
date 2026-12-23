@@ -28,7 +28,7 @@ Unlike traditional serial monitors that dump raw hex values or require custom Py
 
 ### 3.1 Software Requirements
 * **Operating Systems**: Native support for Microsoft Windows 10 & Windows 11 (x64 architecture). 
-* **Python Runtime Compatibility**: Python 3.10 – 3.12 (aligned with the PySide6 version requirements).
+* **Python Runtime Compatibility**: Python 3.10 and 3.11 (`pyqtdarktheme` does not support 3.12).
 * **Key Dependencies**:
   * **UI Framework**: PySide6 (v6.6 – <7.0) — *exclusive binding; PyQt5/PyQt6/PySide2 are strictly excluded*.
   * **Plotting Engine**: pyqtgraph (≥ 0.13) for high-performance canvas rendering.

@@ -33,6 +33,21 @@ GRID_LAYOUTS: Dict[str, Tuple[int, int]] = {
 }
 
 
+class LivePlotViewBox(pg.ViewBox if pg is not None else object):
+    """View box of a live panel. ``following`` is True while its X range only
+    follows the panel it is linked to (which also happens when a panel is
+    resized), so that this can be told from a pan or zoom by the user."""
+
+    following = False
+
+    def linkedViewChanged(self, view, axis) -> None:
+        self.following = True
+        try:
+            super().linkedViewChanged(view, axis)
+        finally:
+            self.following = False
+
+
 @dataclass
 class PlotPanel:
     """State for one subplot cell in the multi-grid live plot.

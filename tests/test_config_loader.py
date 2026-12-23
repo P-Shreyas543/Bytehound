@@ -87,8 +87,6 @@ def test_json_loading(tmp_path):
 
 def test_yaml_loading(tmp_path):
     source = tmp_path / "config.yaml"
-    # Hack: write yaml manually to avoid importing pyyaml which might not be installed in the test env
-    # But wait, config_loader will try to import yaml if it is .yaml.
     yaml_text = """
 protocol:
   - profile_name: Default YAML
@@ -113,10 +111,6 @@ variables:
     enabled: TRUE
 """
     source.write_text(yaml_text, encoding="utf-8")
-    try:
-        import yaml  # noqa: F401
-    except ImportError:
-        pytest.skip("pyyaml not installed")
     cfg = load_config(source)
     assert cfg.protocol.profile_name == "Default YAML"
     assert [s.signal_name for s in cfg.signals_by_frame[0x0010]] == ["YAML_Voltage"]

@@ -168,6 +168,7 @@ class TelemetryTableModel(QAbstractTableModel):
         self._row_index.clear()
         self._is_calc.clear()
         self._key_at.clear()
+        self._staged.clear()
 
         for i, descriptor in enumerate(rows):
             row_data = [str(descriptor.get(h, "-")) for h in COLUMN_HEADERS]
@@ -229,8 +230,6 @@ class TelemetryTableModel(QAbstractTableModel):
         if row is None:
             return False
         data = self._rows[row]
-        if data[5] == raw and data[6] == value and data[8] == status:
-            return True
         data[5] = raw
         data[6] = value
         data[8] = status

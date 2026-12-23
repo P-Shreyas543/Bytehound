@@ -252,7 +252,80 @@ def test_installer_is_rehashed_and_not_launched_if_it_changed(tmp_path, monkeypa
 
     exe.write_bytes(b"genuine installer")
     assert up.launch_installer(str(exe), good.upper()) is True
-    assert launched == [[str(exe), "/SILENT"]]
+    assert launched == [[str(exe), "/SILENT", "/CURRENTUSER", "/RELAUNCH=1"]]
+
+    # Installed for all users: setup must ask for administrator rights.
+    monkeypatch.setattr(up, "is_machine_wide_install", lambda: True)
+    assert up.launch_installer(str(exe), good) is True
+    assert launched[-1] == [str(exe), "/SILENT", "/ALLUSERS", "/RELAUNCH=1"]
+
+
+@pytest.fixture
+def update_host(qapp, tmp_path, monkeypatch):
+    """A window with a finished download; the user answers "Install now"."""
+    import hashlib
+
+    from PySide6.QtWidgets import QMessageBox, QWidget
+
+    import app.ui.updater as up
+    import app.ui.updater_wiring as uw
+
+    events = []
+    folder = tmp_path / "Bytehound_Update_x"
+    folder.mkdir()
+    exe = folder / "Bytehound_Setup.exe"
+    exe.write_bytes(b"installer")
+    monkeypatch.setattr(up.subprocess, "Popen", lambda args, *a, **k: events.append("installer started"))
+
+    class Host(QWidget, uw.UpdaterWiringMixin):
+        accept_close = True
+        answer = QMessageBox.StandardButton.Yes
+        exe_path = exe
+
+        def closeEvent(self, event):
+            events.append("closed" if self.accept_close else "close refused")
+            event.setAccepted(self.accept_close)
+
+        def _popup_question(self, *a, **k):
+            return self.answer
+
+        def _popup_critical(self, *a, **k):
+            events.append("error shown")
+
+        _popup_information = _popup_critical
+
+    host = Host()
+    host.events = events
+    host._progress = MagicMock()
+    host._update_sha256 = hashlib.sha256(b"installer").hexdigest()
+    host._update_dir = str(folder)
+    host.show()
+    yield host
+    host.accept_close = True
+    host.close()
+
+
+def test_update_waits_for_the_window_to_close(update_host):
+    """Setup force-closes a running app: a recording must be finished first."""
+    update_host._on_download_finished(str(update_host.exe_path))
+    assert update_host.events == ["closed", "installer started"]
+
+
+def test_update_does_not_start_if_the_user_keeps_recording(update_host):
+    update_host.accept_close = False
+    update_host._on_download_finished(str(update_host.exe_path))
+    assert "installer started" not in update_host.events
+
+
+def test_declined_or_failed_update_leaves_no_files(update_host):
+    from PySide6.QtWidgets import QMessageBox
+    update_host.answer = QMessageBox.StandardButton.No
+    update_host._on_download_finished(str(update_host.exe_path))
+    assert not update_host.exe_path.parent.exists()
+    update_host.exe_path.parent.mkdir()
+    update_host._update_dir = str(update_host.exe_path.parent)
+    update_host._on_download_error("network")
+    assert not update_host.exe_path.parent.exists()
 
 
 def test_update_downloads_into_a_private_directory(monkeypatch, tmp_path):

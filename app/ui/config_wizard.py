@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import List
 
 import pandas as pd
@@ -14,31 +15,44 @@ from PySide6.QtWidgets import (
     QStackedWidget, QMessageBox, QGroupBox, QFileDialog, QItemDelegate
 )
 
+from ..decoder.config_loader import _parse_frame_id, load_config
 from ..decoder.template_io import load_template_tables, write_workbook_from_tables
-from ..decoder.types import SUPPORTED_CRC_TYPES, SUPPORTED_DATA_TYPES, ParserType
+from ..decoder.types import SUPPORTED_CRC_TYPES, SUPPORTED_FMT_TYPES, ParserType
 from .theming import apply_dialog_theme
 
 
 class ComboBoxDelegate(QItemDelegate):
-    """Table cell delegate rendering a dropdown combo box for seamless options picking."""
+    """Table cell with a list of options. ``editable``: free text as well."""
 
-    def __init__(self, options: List[str], parent=None):
+    def __init__(self, options: List[str], parent=None, *, editable: bool = False):
         super().__init__(parent)
         self.options = options
+        self.editable = editable
 
     def createEditor(self, parent, option, index):
         combo = QComboBox(parent)
+        combo.setEditable(self.editable)
         combo.addItems(self.options)
         return combo
 
     def setEditorData(self, editor: QComboBox, index):
-        val = index.model().data(index, Qt.ItemDataRole.EditRole) or ""
-        idx = editor.findText(str(val))
-        if idx >= 0:
-            editor.setCurrentIndex(idx)
+        # A value that is not an option becomes one: opening and leaving the
+        # cell must not replace it by the first option.
+        val = str(index.model().data(index, Qt.ItemDataRole.EditRole) or "")
+        if editor.findText(val) < 0:
+            editor.addItem(val)
+        editor.setCurrentIndex(editor.findText(val))
 
     def setModelData(self, editor: QComboBox, model, index):
         model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
+
+
+def _frame_key(text) -> object:
+    """Frame IDs compare by value: "0x1000" and "1000" are the same frame."""
+    try:
+        return _parse_frame_id(str(text))
+    except ValueError:
+        return str(text)
 
 
 class ProtocolWizardDialog(QDialog):
@@ -354,7 +368,7 @@ class ProtocolWizardDialog(QDialog):
     def _populate_frames_table(self) -> None:
         self.frames_table.setRowCount(len(self._frames))
         for r, f in enumerate(self._frames):
-            self.frames_table.setItem(r, 0, QTableWidgetItem(str(f.get("frame_id", f"0x{1000+r*0x1000:04X}"))))
+            self.frames_table.setItem(r, 0, QTableWidgetItem(str(f.get("frame_id", f"0x{0x1000 + r * 0x1000:04X}"))))
             self.frames_table.setItem(r, 1, QTableWidgetItem(str(f.get("frame_name", f"Frame_{r+1}"))))
             self.frames_table.setItem(r, 2, QTableWidgetItem(str(f.get("payload_length", 8))))
             self.frames_table.setItem(r, 3, QTableWidgetItem(str(f.get("direction", "rxtx"))))
@@ -373,7 +387,7 @@ class ProtocolWizardDialog(QDialog):
         ])
         self.vars_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
 
-        valid_dtypes = sorted(list(SUPPORTED_DATA_TYPES))
+        valid_dtypes = sorted(list(SUPPORTED_FMT_TYPES))
         self.vars_table.setItemDelegateForColumn(2, ComboBoxDelegate(valid_dtypes, self.vars_table))
 
         self._populate_vars_table()
@@ -449,7 +463,7 @@ class ProtocolWizardDialog(QDialog):
             "Command Name", "Parameter Label", "Data Type", "Scale", "Offset", "Unit", "Min Value", "Max Value", "Default Value"
         ])
         self.tx_fields_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        valid_dtypes = sorted(list(SUPPORTED_DATA_TYPES))
+        valid_dtypes = sorted(list(SUPPORTED_FMT_TYPES))
         self.tx_fields_table.setItemDelegateForColumn(2, ComboBoxDelegate(valid_dtypes, self.tx_fields_table))
         self._populate_tx_fields_table()
 
@@ -582,7 +596,7 @@ class ProtocolWizardDialog(QDialog):
     def _add_frame_row(self) -> None:
         r = self.frames_table.rowCount()
         self.frames_table.insertRow(r)
-        self.frames_table.setItem(r, 0, QTableWidgetItem(f"0x{2000+r*0x1000:04X}"))
+        self.frames_table.setItem(r, 0, QTableWidgetItem(f"0x{0x2000 + r * 0x1000:04X}"))
         self.frames_table.setItem(r, 1, QTableWidgetItem(f"Frame_{r+1}"))
         self.frames_table.setItem(r, 2, QTableWidgetItem("8"))
         self.frames_table.setItem(r, 3, QTableWidgetItem("rxtx"))
@@ -654,11 +668,11 @@ class ProtocolWizardDialog(QDialog):
                 frame_ids.append(item.text().strip())
         if not frame_ids:
             frame_ids = ["0x1000"]
-        valid_dtypes = sorted(list(SUPPORTED_DATA_TYPES))
+        valid_dtypes = sorted(list(SUPPORTED_FMT_TYPES))
         self.vars_table.setItemDelegateForColumn(0, ComboBoxDelegate(frame_ids, self.vars_table))
         self.vars_table.setItemDelegateForColumn(2, ComboBoxDelegate(valid_dtypes, self.vars_table))
-        self.vars_table.setItemDelegateForColumn(7, ComboBoxDelegate(["V", "A", "°C", "%", "s", "ms", "Hz", "W", "Wh", "Ohm", "m/s", "RPM"], self.vars_table))
-        self.vars_table.setItemDelegateForColumn(8, ComboBoxDelegate(["Cell Voltages", "Pack Parameters", "Temperatures", "Pressures", "Main", "General"], self.vars_table))
+        self.vars_table.setItemDelegateForColumn(7, ComboBoxDelegate(["V", "A", "°C", "%", "s", "ms", "Hz", "W", "Wh", "Ohm", "m/s", "RPM"], self.vars_table, editable=True))
+        self.vars_table.setItemDelegateForColumn(8, ComboBoxDelegate(["Cell Voltages", "Pack Parameters", "Temperatures", "Pressures", "Main", "General"], self.vars_table, editable=True))
 
     def _update_step4_delegates(self) -> None:
         """Populate Frame ID and Command Name dropdown delegates in Step 4 tables."""
@@ -736,7 +750,7 @@ class ProtocolWizardDialog(QDialog):
             frames_rows = []
             for r in range(self.frames_table.rowCount()):
                 frames_rows.append({
-                    "frame_id": self.frames_table.item(r, 0).text() if self.frames_table.item(r, 0) else f"0x{1000+r}",
+                    "frame_id": self.frames_table.item(r, 0).text() if self.frames_table.item(r, 0) else f"0x{0x1000 + r:04X}",
                     "frame_name": self.frames_table.item(r, 1).text() if self.frames_table.item(r, 1) else f"Frame_{r}",
                     "payload_length": int(self.frames_table.item(r, 2).text()) if self.frames_table.item(r, 2) else 8,
                     "direction": self.frames_table.item(r, 3).text() if self.frames_table.item(r, 3) else "rxtx",
@@ -813,21 +827,42 @@ class ProtocolWizardDialog(QDialog):
             baud_val = int(self.baud_combo.currentText()) if hasattr(self, "baud_combo") and self.baud_combo.currentText().isdigit() else 115200
             serial_df = pd.DataFrame([{"baud_rate": baud_val, "data_bits": 8, "stop_bits": 1, "parity": "N", "timeout_ms": 100}])
 
-            # Package all tables into canonical workbook mapping synchronized with template_io
+            # The template's extra sheets belong to its example signals: keep
+            # only the rows of frames and signals the user still has.
+            frame_ids = {_frame_key(row["frame_id"]) for row in frames_rows}
+            signals = {(_frame_key(row["id_or_address"]), row["signal_name"]) for row in vars_rows}
+            groups = {row["group"] for row in vars_rows}
+
+            def from_template(name, keep):
+                df = self._template_tables.get(name)
+                return None if df is None else df[[bool(keep(row)) for row in df.to_dict(orient="records")]]
+
+            def has_signal(row):
+                return (_frame_key(row["id_or_address"]), row["signal_name"]) in signals
+
             export_tables = {
                 "Protocol": protocol_df,
                 "Frames": frames_df,
                 "Variables": vars_df,
-                "Bitfields": self._template_tables.get("Bitfields", pd.DataFrame(columns=["id_or_address", "signal_name", "bit_index", "label", "active_text", "inactive_text"])),
-                "Enums": self._template_tables.get("Enums", pd.DataFrame(columns=["id_or_address", "signal_name", "value", "label"])),
-                "CalcGroups": self._template_tables.get("CalcGroups", pd.DataFrame(columns=["group_name", "operations", "unit", "frame_id", "enabled"])),
+                "Bitfields": from_template("Bitfields", has_signal),
+                "Enums": from_template("Enums", has_signal),
+                "CalcGroups": from_template("CalcGroups", lambda row: row["group_name"] in groups),
                 "TxCommands": tx_df,
                 "TxCommandFields": tx_fields_df,
-                "PollingSchedule": self._template_tables.get("PollingSchedule", pd.DataFrame(columns=["id_or_address", "interval_ms", "timeout_ms", "enabled"])),
+                "PollingSchedule": from_template("PollingSchedule", lambda row: _frame_key(row["id_or_address"]) in frame_ids),
                 "SerialDefaults": serial_df,
             }
 
-            write_workbook_from_tables(export_tables, file_path)
+            # Written beside the target and loaded once: a config that cannot
+            # be used must not replace a good file or be reported as a success.
+            target = Path(file_path)
+            draft = target.with_name(target.stem + ".partial.xlsx")
+            try:
+                write_workbook_from_tables(export_tables, draft)
+                load_config(draft)
+                draft.replace(target)
+            finally:
+                draft.unlink(missing_ok=True)
 
             QMessageBox.information(self, "Success", f"Created configuration workbook:\n{file_path}")
             self.protocol_created.emit(file_path)

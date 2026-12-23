@@ -1,84 +1,78 @@
-name: Build & Release (Windows)
+name: Release (Windows)
 
+# Push a tag "v<version in version.json>". The files are tested, built, signed
+# when SignPath is configured, and put in a DRAFT release: nothing is public
+# until a person publishes it.
 on:
   push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
+    tags: ['v*']
 
 permissions:
   contents: read
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  check-version:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-          cache: 'pip'
-
-      - name: Install dependencies
-        shell: pwsh
+      - uses: actions/checkout@v4
+      - name: The tag matches version.json
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller ruff
+          version=$(jq -r .version version.json)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::Tag $GITHUB_REF_NAME, but version.json says $version"; exit 1; }
 
-      - name: Install Inno Setup 6
-        shell: pwsh
-        run: choco install innosetup -y --no-progress
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build.yml
 
-      - name: Lint and check documentation anchors
-        shell: pwsh
-        run: |
-          python -m ruff check app tests
-          python tools/check_doc_anchors.py
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      # "secrets" cannot be used in "if:", "env" can.
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Build Bytehound (.exe, Inno Setup installer, portable zip)
-        shell: pwsh
-        run: python build.py
-
-      - name: Smoke-test frozen Bytehound.exe
-        shell: pwsh
-        run: |
-          $exe = (Resolve-Path ".\dist\Bytehound\Bytehound.exe").Path
-          foreach ($arg in @("--selftest-finish", "--selftest-capture", "--selftest-merge", "--validate app\resources\config_template")) {
-            $p = Start-Process -FilePath $exe -ArgumentList $arg -Wait -PassThru -NoNewWindow
-            if ($p.ExitCode -ne 0) { throw "Selftest failed for '$arg' (rc=$($p.ExitCode))" }
-          }
-
-      - name: Upload unsigned build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Get the unsigned files
+        if: env.SIGNPATH_API_TOKEN == '' || env.SIGNPATH_ORGANIZATION_ID == ''
+        uses: actions/download-artifact@v4
         with:
           name: bytehound-windows-unsigned
-          path: |
-            installer_output/Bytehound_Setup_*.exe
-            dist/Bytehound_*.zip
-            dist/Bytehound/Bytehound.exe
-          if-no-files-found: error
+          path: files
 
-      # Automatically activates once SignPath Foundation approves the project and
-      # SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID are configured in GitHub Secrets.
-      - name: Sign release installer via SignPath Foundation
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+      - name: Sign with SignPath Foundation
+        if: env.SIGNPATH_API_TOKEN != '' && env.SIGNPATH_ORGANIZATION_ID != ''
         uses: signpath/github-action-submit-signing-request@v2
         with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
-          organization-id: '${{ secrets.SIGNPATH_ORGANIZATION_ID }}'
-          project-slug: 'bytehound'
-          signing-policy-slug: 'release-signing'
-          github-artifact-id: 'bytehound-windows-unsigned'
+          api-token: ${{ env.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: bytehound
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
           wait-for-completion: true
-          output-artifact-directory: 'signed-artifacts'
+          output-artifact-directory: files
 
-      - name: Upload signed release artifacts
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: bytehound-windows-signed
-          path: signed-artifacts/
-          if-no-files-found: error
+      - name: Update manifest and checksums of the final files
+        run: |
+          version=$(jq -r .version version.json)
+          setup=$(find files -name "Bytehound_Setup_$version.exe")
+          mkdir out
+          find files -type f -exec mv {} out/ \;
+          sha=$(sha256sum "out/$(basename "$setup")" | cut -d' ' -f1)
+          jq --indent 4 --arg sha "$sha" '.sha256 = $sha' version.json > out/version.json
+          (cd out && sha256sum -- *.exe *.zip > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -r .release_notes version.json > notes.md
+          if [ -z "$SIGNPATH_API_TOKEN" ]; then
+            printf '\nThe installer is not code-signed. Check it against SHA256SUMS.txt.\n' >> notes.md
+          fi
+          gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag --title "Bytehound $GITHUB_REF_NAME" --notes-file notes.md

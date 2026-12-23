@@ -63,14 +63,14 @@ A core tenet: **no variables or frame structures are hard-coded**. Everything is
   - `header_hex`: Sync header bytes in hex (e.g. `AA55` or `0xAA 0x55`).
   - `frame_id_size`: Size of frame ID in bytes (e.g. `1`, `2`, or `4` for CAN).
   - `length_size`: Size of payload length field in bytes (`1` or `2`).
-  - `crc_type`: CRC algorithm (e.g. `crc16_modbus`, `crc8`, `none`, `sum8`, `xor8`).
+  - `crc_type`: CRC algorithm (`crc16_modbus`, `crc16_ccitt`, `crc32` or `none`).
   - `footer_hex` *(optional)*: Trailing footer bytes if applicable.
 - **`Variables` / `FrameVariables` (Required for decoding)** — Payload byte layout per frame:
   - `id_or_address`: Frame ID in hex (e.g. `0x10`) or decimal.
   - `signal_name`: Variable name (e.g. `Battery_Voltage`, `Temperature`).
   - `start_byte`: Zero-indexed byte offset inside the payload (or left empty for auto-packing).
   - `data_type`: Type (`uint8`, `int8`, `uint16`, `int16`, `uint32`, `int32`, `float32`, `float64`, `boolean`).
-  - `byte_order`: `little_endian` (`le`) or `big_endian` (`be`).
+  - `byte_order`: `little` or `big`.
   - `scale` & `offset`: Multiplier and additive offset (Engineering value = `raw * scale + offset`).
   - `unit`: Display unit (e.g. `V`, `A`, `°C`, `RPM`).
   - `count` *(optional)*: Number of elements if this variable is an array.
@@ -197,30 +197,35 @@ If your config defines `TxCommands`:
 ## Build & Distribution
 
 ### Requirements
-1. `pip install pyinstaller`
+1. Python 3.11 and `pip install -r requirements-release.txt` (the exact versions a release is tested with)
 2. [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 ### PyInstaller
 ```bash
-pyinstaller Bytehound.spec
+python build.py
 ```
-Output lives in `dist/Bytehound`.
+This builds `dist/Bytehound`, the licence files, the installer and the portable zip.
 
 ### Inno Setup
-Open `installer.iss` in the Inno Setup Compiler and press F9. The offline installer is produced in `installer_output/`. The default install location is `Program Files\Bytehound`.
+`build.py` runs Inno Setup 6 when it is installed. The offline installer is produced in `installer_output/`. The default install location is `Program Files\Bytehound`.
 
 ---
 
 ## Auto-Update Architecture
 
-The app contains an embedded auto-updater (`app/updater.py`).
+The app contains an embedded auto-updater (`app/ui/updater.py`).
 
 1. **Help → Check for Updates** reads `version.json` and fetches the remote manifest URL.
-2. Versions are compared as `[major, minor, patch]` tuples.
+2. The versions are compared (PEP 440 rules).
 3. If a newer version exists, the user is prompted to download and install.
-4. The downloaded installer is launched silently (`/SILENT`) and the app exits.
+4. The installer's SHA-256 is checked, the app closes (it asks first if a recording is running), the installer runs silently, and the new version starts.
 
-To publish a new version: bump `version.json`, rebuild with PyInstaller + Inno Setup, and host the new installer + manifest at the URLs configured in `version.json`.
+To publish a new version:
+
+1. Bump `version`, `build_date`, `installer_url` and `release_notes` in `version.json`, merge to `master`, and wait for the "Test & build" workflow to pass.
+2. Push the tag `v<version>`. The "Release" workflow tests and builds again and creates a **draft** GitHub release with the installer, the zip, `SHA256SUMS.txt` and the finished `version.json`.
+3. Install the draft's installer on a clean Windows PC and try it with a real device.
+4. Publish the draft, then host the installer and that `version.json` at the URLs in `version.json`. Upload the installer first: running copies offer the update as soon as they see the new manifest.
 
 ## Single-Cell BMS Cycler Deployment Note
 

@@ -109,6 +109,8 @@ artifacts/
 # 11. Third-Party Binaries & Local Configurations
 # ------------------------------------------------------------------------------
 USBCANV2.12_English/
+# NXP register header ("NXP Confidential"): copy it in locally, never commit it
+firmware/MCU_S32K312_Simulator/include/S32K312.h
 
 # ------------------------------------------------------------------------------
 # 12. Device / customer configurations (local only, never committed)

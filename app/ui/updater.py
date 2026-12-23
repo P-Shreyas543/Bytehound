@@ -186,8 +186,28 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+# AppId of installer.iss
+_UNINSTALL_KEY = (r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+                  r"\{FD5F3D1F-A6B1-4A59-99E7-2485AC78B5F6}_is1")
+
+
+def is_machine_wide_install() -> bool:
+    """Installed for all users? Setup then needs /ALLUSERS (administrator
+    prompt); without it a silent update refuses to run, unseen by the user."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _UNINSTALL_KEY, 0, winreg.KEY_READ | view):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def launch_installer(installer_path: str, expected_sha256: str = "") -> bool:
-    """Launch the downloaded installer and exit the app.
+    """Start the downloaded installer. Call it once the app has closed.
 
     The file is hashed again right before it is started: it was verified
     when the download finished, but the user may take a while to answer
@@ -204,16 +224,8 @@ def launch_installer(installer_path: str, expected_sha256: str = "") -> bool:
             except OSError:
                 pass
             return False
-    # /SILENT runs the Inno Setup installer without a wizard but shows progress
-    # /VERYSILENT shows nothing
-    subprocess.Popen([installer_path, "/SILENT"])
-
-    # Graceful exit allows MainWindow.closeEvent to fire, saving UI state
-    # and ensuring background logger threads drain cleanly.
-    from PySide6.QtWidgets import QApplication
-    app = QApplication.instance()
-    if app:
-        app.quit()
-    else:
-        sys.exit(0)
+    # /SILENT shows progress but no wizard; /RELAUNCH=1 is handled by
+    # installer.iss, which starts the new version when it is done.
+    scope = "/ALLUSERS" if is_machine_wide_install() else "/CURRENTUSER"
+    subprocess.Popen([installer_path, "/SILENT", scope, "/RELAUNCH=1"])
     return True

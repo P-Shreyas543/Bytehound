@@ -183,12 +183,11 @@ def _decode_raw_at(payload: bytes, spec: SignalSpec) -> Union[int, float]:
     using a wider struct.unpack_from (4 or 8 bytes) combined with bitwise
     shifting and masking, or fallback to ``int.from_bytes``.
     """
-    if spec.bit_length is not None and spec.bit_length > 1:
+    if spec.bit_length is not None:
         shift = spec.bit_offset if spec.bit_offset is not None else 0
         total_int = int.from_bytes(payload[spec.start_byte : spec.end_byte], byteorder=spec.endianness, signed=False)
         raw = (total_int >> shift) & ((1 << spec.bit_length) - 1)
-        signed = spec.data_type == "int" or (spec.data_type.startswith("int") and not spec.data_type.startswith("uint"))
-        if signed and (raw & (1 << (spec.bit_length - 1))):
+        if spec.is_signed and (raw & (1 << (spec.bit_length - 1))):
             raw -= (1 << spec.bit_length)
         return raw
     if spec.bit_offset is not None:
@@ -233,6 +232,35 @@ def _decode_raw_at(payload: bytes, spec: SignalSpec) -> Union[int, float]:
 
     chunk = payload[start : spec.end_byte]
     return int.from_bytes(chunk, byteorder=spec.endianness, signed=signed)
+
+
+def encode_raw_into(payload: bytearray, spec: SignalSpec, raw: Union[int, float]) -> None:
+    """Inverse of :func:`_decode_raw_at`: write ``raw`` into ``payload``,
+    leaving every bit that belongs to other signals as it was.
+
+    Raises ``OverflowError`` when the value does not fit the field.
+    """
+    start, end = spec.start_byte, spec.end_byte
+    if spec.bit_length is None and not spec.is_boolean:
+        if spec.data_type.startswith("float"):
+            fmt = "f" if spec.byte_length == 4 else "d"
+            payload[start:end] = struct.pack(("<" if spec.endianness == "little" else ">") + fmt, float(raw))
+        else:
+            payload[start:end] = int(raw).to_bytes(spec.byte_length, spec.endianness, signed=spec.is_signed)
+        return
+    value = int(raw)
+    if spec.bit_length is None:
+        mask = 1 << (spec.bit_offset or 0)
+        payload[start] = (payload[start] & ~mask & 0xFF) | (mask if value else 0)
+        return
+    width, shift = spec.bit_length, spec.bit_offset or 0
+    low, high = (-(1 << (width - 1)), (1 << (width - 1)) - 1) if spec.is_signed else (0, (1 << width) - 1)
+    if not low <= value <= high:
+        raise OverflowError(f"{spec.signal_name}: raw value {value} does not fit in {width} bit(s)")
+    field_mask = ((1 << width) - 1) << shift
+    word = int.from_bytes(payload[start:end], spec.endianness)
+    word = (word & ~field_mask) | ((value << shift) & field_mask)
+    payload[start:end] = word.to_bytes(spec.byte_length, spec.endianness)
 
 
 # Sentinel that distinguishes "not yet seen this spec" from "seen and
@@ -342,7 +370,7 @@ def _calculate_groups(
         raw_values = [v for v in raw_group_state.values() if v is not None] if raw_group_state else []
         if raw_values:
             raw_val_calc = calculate_group_value(calc, raw_values)
-            raw_value = int(round(raw_val_calc))
+            raw_value = int(round(raw_val_calc)) if math.isfinite(raw_val_calc) else None
         else:
             raw_value = None
 

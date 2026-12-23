@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import uuid
+from pathlib import Path
 from typing import Optional
 
 # Module-level logger. Routing to stderr / files is left to the host
@@ -51,8 +52,9 @@ from .analysis_theme import (
 from .analysis_widgets import CursorReadoutPanel, StatisticsPanel, TimeAxisItem, OverlayViewBox
 from .log_io import (
     LogEntry, LogLoaderThread, _CSV_CACHE,
-    SessionLoaderThread, SessionWindowThread, entry_value_at, eval_math_expression,
+    SessionLoaderThread, SessionWindowThread, entry_value_at, eval_math_expression, math_components,
 )
+from .saved_settings import saved_int, saved_str_list
 from .xy_plot import XYPlotWindow
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -203,7 +205,7 @@ class CSVExportThread(QThread):
                         row = [f"{merged[i]:.6f}"]
                         for col in data_cols:
                             v = col[i]
-                            row.append("" if not np.isfinite(v) else f"{v:.6g}")
+                            row.append("" if not np.isfinite(v) else f"{v:.12g}")
                         w.writerow(row)
 
                     progress_pct = int((end_idx / total_rows) * 100)
@@ -237,6 +239,10 @@ class SessionExportThread(QThread):
                     progress=lambda pct, i=i: self.sigProgress.emit(
                         int((i * 100 + pct) / max(1, len(self.jobs)))),
                 )
+                if self.isInterruptionRequested():
+                    # A partial file looks like a complete one: remove it.
+                    Path(path).unlink(missing_ok=True)
+                    return
                 written.append(path)
             self.sigFinished.emit(written, total)
         except Exception as e:
@@ -294,7 +300,7 @@ class PlotImageExportThread(QThread):
 
     def run(self):
         try:
-            from PySide6.QtGui import QImage, QColor, QPainter, QPixmap
+            from PySide6.QtGui import QImage, QColor, QPainter
             from PySide6.QtCore import QMarginsF, Qt
 
             if self.mode == "PDF":
@@ -322,16 +328,16 @@ class PlotImageExportThread(QThread):
                 printer.setPageMargins(QMarginsF(10, 10, 10, 10))
 
                 painter = QPainter()
-                painter.begin(printer)
+                if not painter.begin(printer):
+                    raise OSError(f"Cannot write {self.path} (is it open in another program?)")
                 page_rect = printer.pageRect(QPrinter.DevicePixel)
-                pixmap = QPixmap.fromImage(canvas)
-                # Scale to fit page preserving aspect ratio
-                scaled = pixmap.scaled(
+                # QImage, not QPixmap: this is not the GUI thread. Scale to fit page preserving aspect ratio
+                scaled = canvas.scaled(
                     page_rect.width(), page_rect.height(),
                     Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 x_off = int((page_rect.width() - scaled.width()) / 2)
                 y_off = int((page_rect.height() - scaled.height()) / 2)
-                painter.drawPixmap(x_off, y_off, scaled)
+                painter.drawImage(x_off, y_off, scaled)
                 painter.end()
             else:
                 # PNG composite
@@ -349,7 +355,8 @@ class PlotImageExportThread(QThread):
                     painter.drawImage(0, y_offset, img)
                     y_offset += img.height() + 10
                 painter.end()
-                composite.save(self.path)
+                if not composite.save(self.path):
+                    raise OSError(f"Cannot write {self.path} (is it open in another program?)")
 
             self.sigFinished.emit(self.path)
         except Exception as e:
@@ -404,9 +411,7 @@ class AnalysisSuiteWindow(QMainWindow):
         self._qsettings = QSettings(APP_ORG, APP_NAME)
         # Legacy compat: _plot_height was used by an older slider-based UI.
         # Session files may still contain it; default to DEFAULT_PLOT_HEIGHT.
-        self._plot_height = int(
-            self._qsettings.value("analysis/plot_height", DEFAULT_PLOT_HEIGHT)
-        )
+        self._plot_height = saved_int(self._qsettings, "analysis/plot_height", DEFAULT_PLOT_HEIGHT)
         # Guard: True while we're programmatically populating the tree so the
         # model's rowsInserted signal (used to detect drag-drop) doesn't
         # mistake our own inserts for user drops.
@@ -956,8 +961,9 @@ class AnalysisSuiteWindow(QMainWindow):
         self._compute_math_channels(entry)
         self._rebuild_param_list()
         self._rebuild_plots()
-        self._status.showMessage(
-            f"Loaded: {entry.name}  ({len(entry.elapsed)} rows)", 5000)
+        # A session has no rows in memory yet: ask it, not the view.
+        rows = entry.source.rows_in(-np.inf, np.inf) if getattr(entry, "is_session", False) else len(entry.elapsed)
+        self._status.showMessage(f"Loaded: {entry.name}  ({rows:,} rows)", 5000)
 
     def _on_load_error(self, path: str, msg: str):
         self._status.showMessage(f"Error loading {os.path.basename(path)}: {msg}", 8000)
@@ -979,7 +985,27 @@ class AnalysisSuiteWindow(QMainWindow):
         if not ok or not expr.strip():
             return
 
-        self._math_channels[name] = expr.strip()
+        expr = expr.strip()
+        # A mistyped signal name or formula must not look like it was added.
+        problems = []
+        for log in self._logs.values():
+            if getattr(log, "is_session", False):
+                unknown = [c for c in math_components(expr) if c not in log.source.signals()]
+                if unknown:
+                    problems.append(f"{log.name}: no signal named {', '.join(unknown)}")
+                continue
+            try:
+                eval_math_expression(expr, log.columns, log.elapsed)
+            except KeyError as exc:
+                problems.append(f"{log.name}: no signal named {exc.args[0]}")
+            except Exception as exc:
+                problems.append(f"{log.name}: {exc}")
+        if self._logs and len(problems) == len(self._logs):
+            self._popup_warning("Math Channel", f"'{name}' was not added. The formula\n{expr}\n"
+                                "cannot be computed:\n\n" + "\n".join(problems))
+            return
+
+        self._math_channels[name] = expr
         self._qsettings.setValue("analysis/math_channels", self._math_channels)
 
         for log in self._logs.values():
@@ -1004,6 +1030,8 @@ class AnalysisSuiteWindow(QMainWindow):
         self._qsettings.setValue("analysis/math_channels", self._math_channels)
 
         for log in self._logs.values():
+            if getattr(log, "is_session", False):
+                log.set_math_channels(dict(self._math_channels))
             if item in log.columns:
                 del log.columns[item]
 
@@ -1609,8 +1637,12 @@ class AnalysisSuiteWindow(QMainWindow):
         finite = np.isfinite(y)
         y_clean = np.where(finite, y, 0.0)
         weights = np.ones(int(window))
-        summed = np.convolve(y_clean, weights, mode='same')
-        counted = np.convolve(finite.astype(float), weights, mode='same')
+        # The centre of the full result, y.size long. mode='same' returns
+        # `window` values when the window is longer than the log.
+        first = (int(window) - 1) // 2
+        centre = slice(first, first + y.size)
+        summed = np.convolve(y_clean, weights)[centre]
+        counted = np.convolve(finite.astype(float), weights)[centre]
         with np.errstate(invalid='ignore', divide='ignore'):
             out = np.where(counted > 0, summed / counted, np.nan)
         return out
@@ -1831,12 +1863,7 @@ class AnalysisSuiteWindow(QMainWindow):
     _RECENT_MAX = 10
 
     def _load_recent_files(self) -> list[str]:
-        raw = self._qsettings.value(self._RECENT_KEY, [])
-        if isinstance(raw, str):
-            raw = [raw]
-        if not isinstance(raw, list):
-            raw = []
-        return [p for p in raw if p and os.path.isfile(p)]
+        return [p for p in saved_str_list(self._qsettings, self._RECENT_KEY) if os.path.isfile(p)]
 
     def _save_recent_files(self):
         self._qsettings.setValue(self._RECENT_KEY, self._recent_files)
@@ -2652,7 +2679,7 @@ class AnalysisSuiteWindow(QMainWindow):
                     yv = entry.columns[param][idx]
                 if not np.isnan(yv):
                     label = f"{entry.name} · {param}" if multi else entry.name
-                    parts.append(f"{label}: {yv:.2f}")
+                    parts.append(f"{label}: {yv:.6g}")
 
         self._status.showMessage("  |  ".join(parts))
 
@@ -3369,18 +3396,25 @@ class AnalysisSuiteWindow(QMainWindow):
             'remaining': len(pending_logs),
         }
 
+        missing = [i['path'] for i in pending_logs if not self._log_path_exists(i['path'])]
+        if missing:
+            self._popup_warning("Load Session", "These logs were not found (moved or deleted):\n" + "\n".join(missing))
+            pending_logs = [i for i in pending_logs if i['path'] not in missing]
+            self._pending_session['remaining'] = len(pending_logs)
+        if not pending_logs:
+            self._finish_session_restore()
+            return
         for log_info in pending_logs:
             log_path = log_info['path']
-            if not self._log_path_exists(log_path):
-                self._status.showMessage(f"File not found: {log_path}", 5000)
-                self._pending_session['remaining'] -= 1
-                continue
             log_id = uuid.uuid4().hex[:8]
             color = log_info.get('color', self._next_color())
             thread = self._make_loader(log_path, log_id, color)
             thread.sigFinished.connect(
                 lambda lid, p, e, info=log_info: self._on_session_log_loaded(lid, p, e, info))
             thread.error.connect(self._on_load_error)
+            # Counted when the thread ends: a log that fails to load or is
+            # cancelled must not leave the rest of the session unrestored.
+            thread.finished.connect(self._on_session_load_ended)
             thread.finished.connect(lambda t=thread: self._cleanup_thread(t))
             self._loader_threads.append(thread)
             thread.start()
@@ -3392,6 +3426,7 @@ class AnalysisSuiteWindow(QMainWindow):
 
         self._logs[log_id] = entry
         self._add_log_to_sidebar(entry)
+        self._compute_math_channels(entry)
 
         # Update checkbox and offset spinbox from restored UI
         ui = self._log_entries_ui.get(log_id)
@@ -3400,6 +3435,9 @@ class AnalysisSuiteWindow(QMainWindow):
                 ui['checkbox'].setChecked(False)
             ui['spin'].setValue(entry.time_offset)
 
+    def _on_session_load_ended(self):
+        if self._pending_session is None:
+            return
         self._pending_session['remaining'] -= 1
         if self._pending_session['remaining'] <= 0:
             self._finish_session_restore()
@@ -3412,18 +3450,14 @@ class AnalysisSuiteWindow(QMainWindow):
         self._subplot_layout = [list(g) for g in session.get('subplot_layout', [])]
         self._rebuild_param_list()
 
-        # Apply checked state from the flat 'parameters' list.
+        # Checked state from the flat 'parameters' list; the second rebuild
+        # makes every row's subplot selector agree with it.
         self._param_tree.blockSignals(True)
         for i in range(self._param_tree.topLevelItemCount()):
-            top = self._param_tree.topLevelItem(i)
-            for j in range(top.childCount()):
-                child = top.child(j)
-                child.setCheckState(
-                    0,
-                    Qt.Checked if child.text(0) in session['params']
-                    else Qt.Unchecked,
-                )
+            item = self._param_tree.topLevelItem(i)
+            item.setCheckState(0, Qt.Checked if item.text(0) in session['params'] else Qt.Unchecked)
         self._param_tree.blockSignals(False)
+        self._rebuild_param_list()
 
         self._rebuild_plots()
 
@@ -3513,58 +3547,6 @@ class AnalysisSuiteWindow(QMainWindow):
     # ──────────────────────────────────────────────────────────────────
     # Export
     # ──────────────────────────────────────────────────────────────────
-    def _export_visible_csv(self):
-        visible_logs = [e for e in self._logs.values() if e.visible]
-        checked_params = self._get_checked_params()
-        if not visible_logs or not checked_params:
-            self._popup_information("Export CSV", "Please load active logs and check at least one parameter.")
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Current View to CSV", get_analysis_dir(),
-            "CSV Files (*.csv)")
-        if not path:
-            return
-        if not path.lower().endswith('.csv'):
-            path += '.csv'
-
-        rows = []
-        x_range = None
-        if self._plot_widgets:
-            x_range = self._plot_widgets[0].getPlotItem().vb.viewRange()[0]
-
-        for entry in visible_logs:
-            t = entry.elapsed + entry.time_offset
-            for param in checked_params:
-                if param in entry.columns:
-                    y = entry.columns[param]
-                    curve_label = f"{entry.name or entry.id} · {param}"
-                    rows.append({
-                        "curve": curve_label,
-                        "log_name": entry.name or entry.id,
-                        "param": param,
-                        "x": t,
-                        "y": y,
-                        "x_range": x_range,
-                    })
-
-        if not rows:
-            self._popup_information("Export CSV", "No matching parameter series to export.")
-            return
-
-        self._status.showMessage("Exporting CSV...", 3000)
-        self._csv_export_thread = CSVExportThread(path, rows, rate=1, parent=self)
-        self._csv_export_thread.sigFinished.connect(
-            lambda out_path, row_count: self._status.showMessage(
-                f"Exported {row_count} rows to {os.path.basename(out_path)}", 5000
-            )
-        )
-        self._csv_export_thread.sigError.connect(
-            lambda err: self._popup_warning("Export Error", err)
-        )
-        self._csv_export_thread.finished.connect(lambda: setattr(self, "_csv_export_thread", None))
-        self._csv_export_thread.start()
-
     def _export_image(self):
         if not self._plot_widgets:
             self._popup_information("Export", "No plots to export.")
@@ -3678,8 +3660,9 @@ class AnalysisSuiteWindow(QMainWindow):
         for t in list(self._session_view_threads.values()):
             t.wait(10_000)
         self._stats_panel.shutdown(15_000)
-        export = getattr(self, "_session_export_thread", None)
-        if export is not None:
-            export.requestInterruption()
-            export.wait(15_000)
+        for name in ("_session_export_thread", "_export_thread"):
+            export = getattr(self, name, None)
+            if export is not None:
+                export.requestInterruption()
+                export.wait(15_000)
         super().closeEvent(event)

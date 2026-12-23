@@ -10,6 +10,7 @@ mixed into ``MainWindow`` — relies on host helpers ``self._log_activity``,
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -72,6 +73,7 @@ class UpdaterWiringMixin:
         # A fresh private directory per download, not a fixed name in %TEMP%
         # that another process could prepare or swap (CWE-377).
         dest_dir = tempfile.mkdtemp(prefix=f"{APP_NAME}_Update_")
+        self._update_dir = dest_dir
         dest_path = str(Path(dest_dir) / f"{APP_NAME}_Setup.exe")
         self._update_sha256 = sha256
         self._downloader = UpdateDownloader(url, dest_path, expected_sha256=sha256)
@@ -90,6 +92,7 @@ class UpdaterWiringMixin:
         # above the error popup and blocks the user from dismissing it.
         if getattr(self, "_progress", None) is not None:
             self._progress.close()
+        self._discard_update()
         self._popup_critical("Updater Error", f"Download failed:\n{message}")
 
     def _on_download_finished(self, dest_path: str) -> None:
@@ -99,10 +102,27 @@ class UpdaterWiringMixin:
             "Download complete. Install now? The application will restart.",
             buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        if reply != QMessageBox.StandardButton.Yes:
+            self._discard_update()
+            return
+        # Close first: setup force-closes a running app, which would cut off
+        # a recording. The user can still say no to stopping it.
+        if not self.close():
+            self._discard_update()
+            self._popup_information("Updater", "The update was not installed. Check for updates again when you are ready.")
+            return
+        try:
             if not launch_installer(dest_path, getattr(self, "_update_sha256", "")):
                 self._popup_critical(
                     "Updater Error",
                     "The downloaded installer changed after it was verified and was not started. "
                     "Download the update again.",
                 )
+        except OSError as exc:
+            self._popup_critical("Updater Error", f"The installer could not be started:\n{exc}")
+
+    def _discard_update(self) -> None:
+        folder = getattr(self, "_update_dir", None)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+            self._update_dir = None

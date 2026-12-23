@@ -67,9 +67,11 @@ class RawCapture:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         meta = json.dumps(self._metadata, default=str).encode("utf-8")
-        self._fp = self.path.open("wb")
-        self._fp.write(MAGIC + _META_LEN.pack(len(meta)) + meta)
-        self._fp.flush()
+        # Unbuffered: after a failed write the count of bytes that reached the
+        # file must be exact, or the retry would repeat or skip some.
+        self._fp = self.path.open("wb", buffering=0)
+        self._write_all(MAGIC + _META_LEN.pack(len(meta)) + meta)
+        self._bytes_written = 0
         self._thread = threading.Thread(
             target=self._writer_loop, name=f"RawCapture[{self.path.name}]", daemon=False
         )
@@ -116,6 +118,20 @@ class RawCapture:
             self._buf.clear()
             return out
 
+    def _write_all(self, chunk: bytes) -> None:
+        """Write ``chunk``; on an OSError the unwritten rest goes back to the
+        front of the buffer, so a retry continues at the exact byte."""
+        view = memoryview(chunk)
+        try:
+            while view:
+                n = self._fp.write(view) or 0
+                self._bytes_written += n
+                view = view[n:]
+        except OSError:
+            with self._lock:
+                self._buf[:0] = view
+            raise
+
     def _writer_loop(self) -> None:
         try:
             while True:
@@ -124,14 +140,10 @@ class RawCapture:
                 chunk = self._take()
                 if chunk:
                     try:
-                        self._fp.write(chunk)
-                        self._fp.flush()
-                        self._bytes_written += len(chunk)
+                        self._write_all(chunk)
                     except OSError as exc:
                         # Keep the bytes in memory and retry next cycle rather
-                        # than drop them; surface the error once.
-                        with self._lock:
-                            self._buf[:0] = chunk
+                        # than drop them (_write_all did); surface the error once.
                         if self._error is None:
                             self._error = f"Raw capture write error for {self.path.name}: {exc}"
                             _LOG.error(self._error)

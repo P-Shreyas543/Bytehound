@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import difflib
 from pathlib import Path
+from dataclasses import replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .types import (
@@ -618,6 +619,8 @@ def _to_int(value: Any, *, field_name: str) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     val_str = str(value).strip()
+    if val_str.isdecimal():
+        return int(val_str)  # "010" typed by hand is ten, not hex 0x10
     try:
         return int(val_str, 0)
     except ValueError:
@@ -709,7 +712,10 @@ def _parse_protocol(rows: List[Dict[str, str]]) -> ProtocolConfig:
         raise ConfigError("protocol: more than one enabled profile")
 
     row = enabled_rows[0]
-    parser_type_val = ParserType.parse(row.get("parser_type", "")).value
+    try:
+        parser_type_val = ParserType.parse(row.get("parser_type", "")).value
+    except ValueError as exc:
+        raise ConfigError(f"protocol: {exc}") from exc
     is_waveshare = parser_type_val in ("waveshare_can", "waveshare_can_variable_length", "waveshare_can_20_bytes")
 
     try:
@@ -912,6 +918,29 @@ def _parse_frames(rows: List[Dict[str, str]]) -> Dict[int, FrameDefinition]:
     return frames
 
 
+def _start_byte(row: Dict[str, str], field_name: str) -> Optional[int]:
+    text = str(row.get("start_byte") or "").strip()
+    if not text:
+        return None
+    start = _to_int(text, field_name=field_name)
+    if start < 0:
+        raise ConfigError(f"{field_name}: start_byte must be 0 or more (got {start})")
+    return start
+
+
+def _frames_using_start_byte(rows: List[Dict[str, str]]) -> set[int]:
+    """Frames where start_byte places at least one signal beyond byte 0.
+
+    In those, 0 is a position like any other. Sheets that fill the whole
+    column with 0 mean "not used" and keep packing signals in row order.
+    """
+    out: set[int] = set()
+    for row_no, row in enumerate(rows, start=2):
+        if row.get("id_or_address", "").strip() and _start_byte(row, f"variables row {row_no}.start_byte"):
+            out.add(_parse_frame_id(row["id_or_address"], field_name=f"variables row {row_no}.id_or_address"))
+    return out
+
+
 def _parse_variables(
     rows: List[Dict[str, str]], frames: Dict[int, FrameDefinition], parser_type: str = "framed"
 ) -> List[SignalSpec]:
@@ -921,6 +950,7 @@ def _parse_variables(
     seen: Dict[int, set[str]] = {}
 
     default_endian = "little"
+    frames_with_offsets = _frames_using_start_byte(rows)
 
     for row_no, row in enumerate(rows, start=2):
         if _is_blank_row(row) or (not row.get("id_or_address", "").strip() and not row.get("signal_name", "").strip()):
@@ -949,7 +979,14 @@ def _parse_variables(
         byte_length = FMT_SIZES[fmt]
         data_type = _fmt_to_data_type(fmt)
 
-        explicit_start = _to_optional_int(row.get("start_byte"), field_name=f"variables row {row_no}.start_byte")
+        try:
+            read_write = ReadWrite.parse(row.get("read_write", "")).value
+        except ValueError as exc:
+            raise ConfigError(f"variables row {row_no}: {exc}") from exc
+
+        explicit_start = _start_byte(row, f"variables row {row_no}.start_byte")
+        if explicit_start == 0 and frame_id not in frames_with_offsets:
+            explicit_start = None
         if explicit_start is not None:
             if frame_id in bool_bit_counts:
                 pending = bool_bit_counts.pop(frame_id)
@@ -1012,7 +1049,17 @@ def _parse_variables(
                 sig_bit_len = _to_int(bit_len_raw, field_name="bit_length") if bit_len_raw else None
                 if sig_bit_len is not None:
                     sig_bit_off = _to_int(explicit_bit_raw.strip(), field_name="bit_index") if explicit_bit_raw.strip() else 0
+                    if sig_bit_len < 1 or sig_bit_off < 0 or sig_bit_off + sig_bit_len > 8 * byte_length:
+                        raise ConfigError(
+                            f"variables row {row_no}: bit_index {sig_bit_off} with bit_length {sig_bit_len} "
+                            f"does not fit in {fmt} (bits 0..{8 * byte_length - 1})"
+                        )
                 else:
+                    if explicit_bit_raw.strip():
+                        raise ConfigError(
+                            f"variables row {row_no}: {name!r} has a bit_index but no bit_length; "
+                            f"give the number of bits, or leave bit_index blank to use all of {fmt}"
+                        )
                     sig_bit_off = None
 
             signals.append(
@@ -1032,7 +1079,7 @@ def _parse_variables(
                     source_name=name,
                     enabled=True,
                     description=row.get("description", ""),
-                    read_write=ReadWrite.parse(row.get("read_write", "")).value,
+                    read_write=read_write,
                     min_value=_to_optional_float(row.get("min_value", ""), "variables.min_value"),
                     max_value=_to_optional_float(row.get("max_value", ""), "variables.max_value"),
                     bit_offset=sig_bit_off,
@@ -1149,33 +1196,23 @@ def _validate_signal_ranges(signals: Iterable[SignalSpec]) -> None:
             raise ConfigError(f"{sig.signal_name}: start_byte must be >= 0")
         by_frame.setdefault(sig.frame_id, []).append(sig)
     for frame_id, specs in by_frame.items():
-        ordered = sorted(specs, key=lambda s: (s.start_byte, s.end_byte, s.bit_offset if s.bit_offset is not None else -1))
-        last_end = -1
-        last_sig: Optional[SignalSpec] = None
-        bool_bits_seen: Dict[int, set[int]] = {}  # start_byte → set of bit_offsets
-        for sig in ordered:
-            if sig.is_boolean and last_sig is not None and last_sig.is_boolean and sig.start_byte == last_sig.start_byte:
-                # Check for bit_offset collision within the same byte
-                if sig.bit_offset is not None:
-                    byte_bits = bool_bits_seen.setdefault(sig.start_byte, set())
-                    if sig.bit_offset in byte_bits:
-                        raise ConfigError(
-                            f"frame 0x{frame_id:X}: boolean signal {sig.signal_name!r} "
-                            f"collides with another boolean on byte {sig.start_byte}, "
-                            f"bit_offset {sig.bit_offset}"
-                        )
-                    byte_bits.add(sig.bit_offset)
-            elif sig.start_byte < last_end:
-                last_name = last_sig.signal_name if last_sig else ""
+        taken = 0
+        placed: List[SignalSpec] = []
+        for sig in sorted(specs, key=lambda s: (s.start_byte, s.end_byte, s.bit_offset or 0)):
+            bits = sig.payload_bits
+            if bits & taken:
+                other = next(p for p in placed if p.payload_bits & bits)
+                if sig.is_boolean and other.is_boolean:
+                    raise ConfigError(
+                        f"frame 0x{frame_id:X}: boolean signal {sig.signal_name!r} "
+                        f"collides with another boolean on byte {sig.start_byte}, "
+                        f"bit_offset {sig.bit_offset}"
+                    )
                 raise ConfigError(
-                    f"frame 0x{frame_id:X}: signal {sig.signal_name!r} overlaps {last_name!r}"
+                    f"frame 0x{frame_id:X}: signal {sig.signal_name!r} overlaps {other.signal_name!r}"
                 )
-            else:
-                # First boolean at a new start_byte — register its bit
-                if sig.is_boolean and sig.bit_offset is not None:
-                    bool_bits_seen.setdefault(sig.start_byte, set()).add(sig.bit_offset)
-            last_end = sig.end_byte
-            last_sig = sig
+            taken |= bits
+            placed.append(sig)
 
 
 def _parse_bitfields(
@@ -1198,6 +1235,8 @@ def _parse_bitfields(
             raise ConfigError(f"bitfields row {row_no}: unknown variable {variable_name!r}")
 
         bit_index = _to_int(row["bit_index"], field_name="bit_index")
+        if bit_index < 0:
+            raise ConfigError(f"bitfields row {row_no}: bit_index must be 0 or more (got {bit_index})")
         label = row["label"]
 
         sig_key = (frame_id, variable_name)
@@ -1384,19 +1423,32 @@ def _parse_tx_commands(
     return commands
 
 
+_PARITIES = {"N", "E", "O", "M", "S", "NONE", "EVEN", "ODD", "MARK", "SPACE"}
+
+
 def _parse_serial_defaults(rows: List[Dict[str, str]]) -> SerialDefaults:
     non_blank = [r for r in rows if not _is_blank_row(r)]
     if not non_blank:
         return SerialDefaults()
     _optional_columns_ok(non_blank, _SERIAL_DEFAULTS_REQUIRED, "serial_defaults")
     row = non_blank[0]
-    return SerialDefaults(
+    defaults = SerialDefaults(
         baud_rate=_to_int(row.get("baud_rate", 115200), field_name="serial_defaults.baud_rate"),
         data_bits=_to_int(row.get("data_bits", 8), field_name="serial_defaults.data_bits"),
         stop_bits=_to_float(row.get("stop_bits", 1.0), 1.0, "serial_defaults.stop_bits"),
         parity=(row.get("parity", "N") or "N").strip().upper(),
         timeout_ms=_to_int(row.get("timeout_ms", 100), field_name="serial_defaults.timeout_ms"),
     )
+    for column, ok, expected in (
+        ("baud_rate", defaults.baud_rate > 0, "more than 0"),
+        ("data_bits", defaults.data_bits in (5, 6, 7, 8), "5, 6, 7 or 8"),
+        ("stop_bits", defaults.stop_bits in (1.0, 1.5, 2.0), "1, 1.5 or 2"),
+        ("parity", defaults.parity in _PARITIES, "N, E, O, M or S"),
+        ("timeout_ms", defaults.timeout_ms >= 0, "0 or more"),
+    ):
+        if not ok:
+            raise ConfigError(f"serial_defaults: {column} must be {expected} (got {getattr(defaults, column)!r})")
+    return replace(defaults, parity=defaults.parity[:1])
 
 
 def _parse_polling_schedules(rows: List[Dict[str, str]]) -> List[PollingScheduleSpec]:
@@ -1415,12 +1467,11 @@ def _parse_polling_schedules(rows: List[Dict[str, str]]) -> List[PollingSchedule
         if target_id in seen_ids:
             raise ConfigError(f"polling_schedule row {row_no}: duplicate polling schedule for ID 0x{target_id:X}")
         seen_ids.add(target_id)
-        schedules.append(
-            PollingScheduleSpec(
-                target_id=target_id,
-                interval_ms=_to_int(row["interval_ms"], field_name="polling_schedule.interval_ms"),
-                timeout_ms=_to_int(row["timeout_ms"], field_name="polling_schedule.timeout_ms"),
-                enabled=enabled,
-            )
-        )
+        times = {}
+        for column in ("interval_ms", "timeout_ms"):
+            times[column] = _to_int(row[column], field_name=f"polling_schedule.{column}")
+            if times[column] <= 0:
+                raise ConfigError(
+                    f"polling_schedule row {row_no}: {column} must be more than 0 (got {times[column]})")
+        schedules.append(PollingScheduleSpec(target_id=target_id, enabled=enabled, **times))
     return schedules

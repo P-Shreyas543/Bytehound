@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.protocol.packet_parser import (
     create_parser,
     FramedParser,
@@ -182,3 +184,82 @@ def test_framed_crc_mismatch_emits_one_error_per_frame(config):
         f"Expected exactly 5 CRC errors for 5 bad frames, got {len(error_packets)}"
     )
     assert all("CRC" in (p.error or "") for p in error_packets)
+
+
+# ─── A corrupted length byte costs one frame, not every frame it claims ─────
+
+
+def _numbered_frames(proto, count, payload_size=8):
+    from app.protocol.packet_builder import build_packet
+    return [bytearray(build_packet(proto, 0x1000, i.to_bytes(4, "big") + bytes(payload_size - 4)))
+            for i in range(count)]
+
+
+def _numbers(packets):
+    return [int.from_bytes(p.payload[:4], "big") for p in packets if p.ok]
+
+
+def _assert_every_byte_accounted_for(parser):
+    st = parser.stats
+    assert st.bytes_in == (st.frame_bytes_ok + st.frame_bytes_rejected + st.discarded_bytes
+                           + st.overflow_bytes + parser.buffered_bytes)
+
+
+@pytest.mark.parametrize("length_size, bad_length", [(1, 0x70), (1, 9), (1, 3), (2, 0x7008), (2, 0x0108)])
+@pytest.mark.parametrize("chunk", [1, 7, 64, 100_000])
+def test_corrupted_length_loses_only_that_frame(length_size, bad_length, chunk):
+    proto = dummy_protocol_config(length_size=length_size, header=b"\xAA\x55")
+    frames = _numbered_frames(proto, 200)
+    frames[10][4:4 + length_size] = bad_length.to_bytes(length_size, "big")
+    stream = b"".join(frames)
+
+    parser, packets = FramedParser(proto), []
+    for i in range(0, len(stream), chunk):
+        parser.feed(stream[i:i + chunk])
+        packets += parser.extract_all()
+
+    assert _numbers(packets) == [n for n in range(200) if n != 10]
+    assert sum(not p.ok for p in packets) == 1
+    _assert_every_byte_accounted_for(parser)
+
+
+def test_corrupted_length_recovers_within_two_frames():
+    """The live view must not go silent while the parser waits for bytes that
+    a damaged length field promised."""
+    proto = dummy_protocol_config(length_size=2, header=b"\xAA\x55")
+    bad, *good = _numbered_frames(proto, 3)
+    bad[4:6] = b"\x70\x08"
+    parser = FramedParser(proto)
+    parser.feed(bytes(bad) + b"".join(good))
+    assert _numbers(parser.extract_all()) == [1, 2]
+
+
+def test_long_frame_carrying_another_frame_is_not_split():
+    """A gateway may tunnel a complete frame as payload: while the outer frame
+    is still arriving, the inner one must not be mistaken for the stream."""
+    from app.protocol.packet_builder import build_packet
+    proto = dummy_protocol_config(length_size=2, header=b"\xAA\x55")
+    inner = bytes(_numbered_frames(proto, 1)[0])
+    outer = build_packet(proto, 0x2000, inner + bytes(60))
+    parser = FramedParser(proto)
+    packets = []
+    for i in range(0, len(outer), 5):
+        parser.feed(outer[i:i + 5])
+        packets += parser.extract_all()
+    assert [(p.ok, p.frame_id) for p in packets] == [(True, 0x2000)]
+
+
+@pytest.mark.parametrize("mode", ["slip", "hdlc", "cobs"])
+def test_delimited_modes_confine_damage_to_one_delimited_frame(mode):
+    from app.protocol.packet_builder import build_packet
+    from app.protocol.packet_parser import escape_frame
+    proto = dummy_protocol_config(length_size=2, header=b"\xAA\x55", escape_mode=mode)
+    inner_proto = dummy_protocol_config(length_size=2, header=b"\xAA\x55")
+    damaged = bytearray(build_packet(inner_proto, 0x1000, bytes(8)))
+    damaged[4] = 0x70
+    good = [bytes(f) for f in _numbered_frames(proto, 3)]
+    parser = FramedParser(proto)
+    parser.feed(escape_frame(bytes(damaged), mode) + good[0])
+    packets = parser.extract_all()
+    assert _numbers(packets) == [0], "the very next frame must decode, without waiting for more"
+    assert sum(not p.ok for p in packets) == 1

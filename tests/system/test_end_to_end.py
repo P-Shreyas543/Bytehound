@@ -11,9 +11,11 @@ import os
 import struct
 import subprocess
 import sys
+import time
 
 import openpyxl
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from tests.system.conftest import CANONICAL_CONFIG, number, table_values, tcp_settings, wait_until
 from tests.system.sim_device import FRAME_CELLS, PtyBms, encode_frame
@@ -175,3 +177,55 @@ def test_config_validator_cli(config, expected_rc):
         env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
     )
     assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+
+def test_adding_a_signal_with_another_unit_keeps_the_plot_live(window, device):
+    """Linked plots re-align when one is resized or gets a second Y axis.
+    That was taken for a pan by the user: the live plot froze ("Explore")."""
+    connect(window, tcp_settings(device))
+    window._layout_combo.setCurrentText("2×2")
+    window._set_plot_live(True)
+    for key in ((0x10, "Cell Voltage 1"), (0x30, "BMS State")):
+        window._add_signal_to_panel(0, key)
+        for _ in range(20):
+            QApplication.processEvents()
+            time.sleep(0.01)
+    assert window._plot_panels[0].right_vb is not None
+    assert window._plot_live
+    window.resize(window.width() + 150, window.height() + 120)
+    for _ in range(20):
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert window._plot_live
+    # A real pan, on any panel, still stops the plot from running away.
+    window._plot_panels[1].plot_item.getViewBox().translateBy(x=-1.0)
+    assert not window._plot_live
+
+
+def test_first_launch_shows_a_usable_layout(qapp, device, error_boxes, tmp_path, monkeypatch):
+    """Without saved settings the live plot had no height at all, and the
+    Raw Console was a tab of the wrong group, on top of the status bar."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QTabBar
+
+    import app.ui.main_window as mw
+    ini = str(tmp_path / "fresh.ini")
+    monkeypatch.setattr(mw, "QSettings", lambda *a: QSettings(ini, QSettings.Format.IniFormat))
+    w = mw.MainWindow()
+    try:
+        w.show()
+        w._load_config_from_path(CANONICAL_CONFIG, suppress_popups=True)
+        connect(w, tcp_settings(device))
+        w._add_signal_to_panel(0, (0x10, "Cell Voltage 1"))
+        for _ in range(50):
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert min(p.plot_item.getViewBox().height() for p in w._plot_panels) > 80
+        assert w.tabifiedDockWidgets(w._console_dock) == [w._activity_dock]
+        assert w._console_dock not in w.tabifiedDockWidgets(w._bitfields_dock)
+        bars = [t for t in w.findChildren(QTabBar) if t.parent() is w and t.isVisible()]
+        assert len(bars) == 2
+        assert all(t.geometry().bottom() <= w.statusBar().geometry().top() for t in bars)
+    finally:
+        w._disconnect(reason="Application closed")
+        w.close()

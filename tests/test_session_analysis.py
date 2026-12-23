@@ -4,6 +4,7 @@ force over the full-resolution CSV data."""
 from __future__ import annotations
 
 import math
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -229,7 +230,52 @@ def test_summary_extends_incrementally_to_the_same_result(session, tmp_path):
     assert [int(i) for i in grown._summary["segments"]] == [s.index for s in keep + rest]
     for key, arr in want.items():
         got = grown._summary[key]
-        if arr.dtype == object:
+        if arr.dtype.kind == "U":
             assert list(got) == list(arr), key
         else:
             np.testing.assert_allclose(got, arr, rtol=1e-12, atol=1e-12, equal_nan=True, err_msg=key)
+
+
+# ─── Session folders are shared between people: their files are untrusted ───
+
+
+class _Payload:
+    def __init__(self, marker):
+        self.marker = str(marker)
+
+    def __reduce__(self):
+        return (Path.touch, (Path(self.marker),))
+
+
+def _copy_session(session, tmp_path):
+    folder = tmp_path / "copy"
+    shutil.copytree(session.folder, folder)
+    return folder
+
+
+@pytest.mark.parametrize("which", ["cache", "summary"])
+def test_opening_a_session_never_runs_code_from_its_files(session, tmp_path, which):
+    folder = _copy_session(session, tmp_path)
+    marker = tmp_path / "owned"
+    victim = SessionSource(folder)
+    target = victim.segments[0].cache if which == "cache" else victim.summary_path
+    np.savez_compressed(target, signals=np.array([_Payload(marker)], dtype=object), segments=np.array([1]))
+    src = SessionSource(folder)
+    src.ensure_caches()
+    assert not marker.exists()
+    assert src.signals() == session.signals(), "the untrusted file is rebuilt from the CSV"
+
+
+def test_caches_of_earlier_versions_are_rebuilt(session, tmp_path):
+    """Up to v1.2.6 the signal names were stored as pickled objects."""
+    folder = _copy_session(session, tmp_path)
+    old = SessionSource(folder)
+    for path in [s.cache for s in old.segments] + [old.summary_path]:
+        with np.load(path, allow_pickle=True) as z:
+            data = {k: z[k] for k in z.files}
+        data["signals"] = np.array([str(n) for n in data["signals"]], dtype=object)
+        np.savez_compressed(path, **data)
+    src = SessionSource(folder)
+    src.ensure_caches()
+    p = _param(src)
+    assert src.stats(p, 0, src.duration).n == session.stats(p, 0, session.duration).n

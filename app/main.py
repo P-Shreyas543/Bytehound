@@ -17,6 +17,7 @@ import os
 import pstats
 import signal
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
@@ -37,12 +38,23 @@ _LOGGING_CONFIGURED = False
 _CRASH_DIALOG_OPEN = False
 
 
-def _fallback_log_dir() -> Path:
+def _user_log_dir() -> Path:
     from app.ui.main_window import APP_NAME
     if sys.platform == "win32":
         base = Path(os.getenv("APPDATA") or Path.home())
         return base / APP_NAME / "logs"
     return Path.home() / f".{APP_NAME.lower()}" / "logs"
+
+
+def _log_dirs() -> list[Path]:
+    """Folders for bytehound.log, best first.
+
+    An installed build never logs into its program folder: updates and the
+    uninstaller delete it, and with it the evidence of what went wrong.
+    """
+    if getattr(sys, "frozen", False):
+        return [_user_log_dir()]
+    return [_PROJECT_ROOT / "logs", _user_log_dir()]
 
 
 def _create_file_handler(log_path: Path) -> RotatingFileHandler | None:
@@ -76,10 +88,11 @@ def configure_logging(level: int = logging.INFO, console: bool = False) -> None:
         console_handler.setFormatter(formatter)
         root.addHandler(console_handler)
 
-    primary_path = _PROJECT_ROOT / "logs" / "bytehound.log"
-    file_handler = _create_file_handler(primary_path)
-    if file_handler is None:
-        file_handler = _create_file_handler(_fallback_log_dir() / "bytehound.log")
+    file_handler = None
+    for folder in _log_dirs():
+        file_handler = _create_file_handler(folder / "bytehound.log")
+        if file_handler is not None:
+            break
     if file_handler is not None:
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
@@ -115,32 +128,44 @@ def configure_logging(level: int = logging.INFO, console: bool = False) -> None:
         sys.__excepthook__(exc_type, exc, tb)
 
     sys.excepthook = _handle_uncaught
+    # threading.Thread does not use sys.excepthook: without this, a crash in
+    # a background thread never reached the log of a windowed build.
+    threading.excepthook = lambda a: _handle_uncaught(a.exc_type, a.exc_value, a.exc_traceback)
     _LOGGING_CONFIGURED = True
 
 
 def _show_crash_dialog(exc_type, exc, tb) -> None:
-    """Modal crash dialog with copy-to-clipboard. No-op if no QApplication.
+    """Report a crash in a modal dialog. No-op if no QApplication.
 
-    Called from sys.excepthook, so it must never raise. The caller wraps
-    this in its own try/except as a defence-in-depth layer.
+    Called from sys.excepthook, in whichever thread crashed. Widgets may only
+    be used from the GUI thread, so a crash elsewhere is handed over to it.
     """
-    global _CRASH_DIALOG_OPEN
-    if _CRASH_DIALOG_OPEN:
+    if exc_type is SystemExit:
         return
-    _CRASH_DIALOG_OPEN = True
-
     import traceback
-    try:
-        from PySide6.QtWidgets import QApplication, QMessageBox
-        from app.ui.main_window import APP_NAME
-    except Exception:
-        return
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
     app = QApplication.instance()
     if app is None:
         return  # Crash happened before/after the app — terminal output only.
-
     tb_text = "".join(traceback.format_exception(exc_type, exc, tb))
     short = f"{exc_type.__name__}: {exc}"
+    if threading.current_thread() is threading.main_thread():
+        _exec_crash_dialog(short, tb_text)
+    else:
+        QTimer.singleShot(0, app, lambda: _exec_crash_dialog(short, tb_text))
+
+
+def _exec_crash_dialog(short: str, tb_text: str) -> None:
+    """Modal dialog with copy-to-clipboard; one at a time."""
+    global _CRASH_DIALOG_OPEN
+    if _CRASH_DIALOG_OPEN:
+        return
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from app.ui.main_window import APP_NAME
+    _CRASH_DIALOG_OPEN = True
 
     box = QMessageBox()
     box.setIcon(QMessageBox.Icon.Critical)
@@ -302,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.profile:
         return _run_app()
 
-    profile_dir = _PROJECT_ROOT / "logs"
+    profile_dir = _log_dirs()[0]
     profile_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     prof_path = profile_dir / f"bytehound-{stamp}.prof"
