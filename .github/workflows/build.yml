@@ -1,0 +1,93 @@
+name: Test & build (Windows)
+
+# Runs for every pull request and push to master, and is called by
+# release.yml, so that a release is built exactly as it was tested.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+    outputs:
+      artifact-id:
+        description: Id of the uploaded, unsigned release files
+        value: ${{ jobs.build.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: '3.11'
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-release.txt
+      - name: Install the pinned release dependencies
+        run: python -m pip install -r requirements-release.txt
+      - name: Lint and check documentation anchors
+        run: |
+          python -m ruff check app tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/check_doc_anchors.py
+      - name: Tests
+        run: python -m pytest -n 4 --dist loadfile --timeout 300 -ra
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-release.txt
+      - name: Install the pinned release dependencies
+        run: python -m pip install -r requirements-release.txt
+
+      - name: Install Inno Setup 6
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --version=6.7.3 -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Build exe, installer and portable zip
+        run: python build.py
+
+      - name: The build produced an installer
+        run: |
+          $version = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          $setup = "installer_output\Bytehound_Setup_$version.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not built" }
+
+      - name: Self-test the frozen exe
+        run: ./tools/ci_selftest.ps1 -Exe dist\Bytehound\Bytehound.exe
+
+      - name: Install, update and uninstall
+        run: ./tools/ci_installer_test.ps1
+
+      - name: Upload the unsigned release files
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: bytehound-windows-unsigned
+          path: |
+            installer_output/Bytehound_Setup_*.exe
+            dist/Bytehound_*.zip
+          if-no-files-found: error

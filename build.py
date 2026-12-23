@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -106,7 +107,6 @@ def update_index_html_version() -> None:
         return
     try:
         content = docs_path.read_text(encoding="utf-8")
-        import re
         new_content, count = re.subn(
             r"Manual — Version \d+\.\d+\.\d+",
             f"Manual — Version {version}",
@@ -219,20 +219,61 @@ def copy_branding() -> int:
     return len(files)
 
 
-def copy_presets() -> int:
-    """Copy key workbook configs and DBC files next to the exe for user convenience."""
-    files_to_copy = [
-        ROOT / "configs" / "Ather_v1_0_1.xlsx",   # local only (configs/ is git-ignored)
-        ROOT / "configs" / "Ather_v1_0_1.dbc",
+def _runtime_distributions() -> list:
+    """Installed distributions of requirements.txt and everything they need."""
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+
+    lines = (Path(__file__).resolve().parent / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    todo = [Requirement(line) for line in lines if line.strip() and not line.startswith(("#", "-"))]
+    found: dict[str, metadata.Distribution] = {}
+    while todo:
+        req = todo.pop()
+        if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+            continue
+        try:
+            dist = metadata.distribution(req.name)
+        except metadata.PackageNotFoundError:
+            continue
+        name = dist.metadata["Name"]
+        if name not in found:
+            found[name] = dist
+            todo += [Requirement(r) for r in dist.requires or []]
+    return [found[name] for name in sorted(found, key=str.lower)]
+
+
+def write_licences() -> None:
+    """Put our licence, the LGPL/GPL texts and the notices of every bundled
+    library next to the exe. The libraries' licences require it."""
+    shutil.copy2(ROOT / "LICENSE", DIST_DIR / "LICENSE.txt")
+    shutil.copytree(ROOT / "licenses", DIST_DIR / "licenses", dirs_exist_ok=True)
+    parts = [
+        "Bytehound bundles the following third-party components.\n\n"
+        "Qt, PySide6 and shiboken6 (The Qt Company Ltd. and contributors) are used under the\n"
+        "GNU Lesser General Public License v3; see licenses/LGPL-3.0.txt and licenses/GPL-3.0.txt.\n"
+        "They are separate, unmodified libraries in the _internal folder and can be replaced with\n"
+        "compatible builds. Source code: https://download.qt.io/ and https://code.qt.io/\n"
     ]
-    copied = 0
-    for src in files_to_copy:
-        if src.exists():
-            dst = DIST_DIR / src.name
-            shutil.copy2(src, dst)
-            print(f"[build] copied preset config {src.name} -> {dst}")
-            copied += 1
-    return copied
+    for dist in _runtime_distributions():
+        meta = dist.metadata
+        licence = meta.get("License-Expression") or meta.get("License") or ""
+        if not licence.strip() or len(licence) > 200:
+            licence = "; ".join(c.split("::")[-1].strip() for c in meta.get_all("Classifier") or []
+                                if c.startswith("License ::")) or "see below"
+        parts.append(f"{'=' * 78}\n{meta['Name']} {dist.version}\nLicense: {licence}\n"
+                     f"{meta.get('Home-page') or ''}\n")
+        for file in dist.files or []:
+            if re.search(r"(^|/)(licen[cs]e|copying|notice)[^/]*$", file.as_posix(), re.IGNORECASE) \
+                    and file.suffix.lower() not in (".py", ".pyc"):
+                text = Path(str(file.locate())).read_text(encoding="utf-8", errors="replace")
+                parts.append(f"--- {file.as_posix()} ---\n{text}\n")
+    python_licence = Path(sys.base_prefix) / "LICENSE.txt"      # Windows installs
+    if python_licence.exists():
+        parts.append(f"{'=' * 78}\nPython {sys.version.split()[0]}\n"
+                     + python_licence.read_text(encoding="utf-8", errors="replace"))
+    (DIST_DIR / "THIRD_PARTY_NOTICES.txt").write_text("\n".join(parts), encoding="utf-8")
+    print("[build] wrote licences and THIRD_PARTY_NOTICES.txt")
 
 
 def make_zip() -> Path:
@@ -362,8 +403,8 @@ def run_inno_setup() -> tuple[int, Path | None]:
         size_mb = installer.stat().st_size / (1024 * 1024)
         print(f"[build] installer ready: {installer}  ({size_mb:.1f} MB)")
         return rc, installer
-    print(f"[build] installer built in {out_dir}/ but expected file not found")
-    return rc, None
+    print(f"[build] ERROR: Inno Setup did not produce {installer}", file=sys.stderr)
+    return 1, None
 
 
 def main() -> int:
@@ -371,11 +412,7 @@ def main() -> int:
     parser.add_argument("--no-clean",     action="store_true", help="skip wiping build/ and dist/")
     parser.add_argument("--no-zip",       action="store_true", help="skip the zip step")
     parser.add_argument("--no-installer", action="store_true", help="skip Inno Setup installer step")
-    # Auto-commit is gated behind --release so local dev builds never mutate
-    # version.json's sha256 in git. A developer poking at the build would
-    # otherwise overwrite the hash of the CI-published installer with one
-    # tied to their local PE timestamps, breaking the updater integrity check.
-    parser.add_argument("--release",      action="store_true", help="treat this as a release build (auto-commit version.json sha256 when it changes)")
+    parser.add_argument("--release",      action="store_true", help="release build: record the installer's sha256 in version.json and commit it")
     args, passthrough = parser.parse_known_args()
 
     if not SPEC.exists():
@@ -404,7 +441,7 @@ def main() -> int:
     print(f"\n[build] done. exe at: {exe}")
 
     copy_branding()
-    copy_presets()
+    write_licences()
 
     if signing_enabled():
         rc = sign_exe(exe)
@@ -418,23 +455,19 @@ def main() -> int:
     # for the auto-updater integrity check to be meaningful.
     installer_path: Path | None = None
     if not args.no_installer:
-        _rc, installer_path = run_inno_setup()
+        rc, installer_path = run_inno_setup()
+        if rc != 0:
+            return rc
 
-    if installer_path is not None:
+    # version.json is the published update manifest: its sha256 describes the
+    # installer users download, so only a release build may change it.
+    if args.release:
+        if installer_path is None:
+            print("[build] ERROR: --release needs the installer, and none was built.", file=sys.stderr)
+            return 1
         _digest, sha_changed = write_sha256(installer_path)
-        # Only auto-commit when we hashed the real installer — hashing the
-        # inner exe as a fallback would produce a sha256 that doesn't match
-        # the binary served at installer_url, which is worse than leaving
-        # version.json untouched.
-        if sha_changed and args.release:
+        if sha_changed:
             auto_commit_version_manifest(read_version())
-        elif sha_changed:
-            print("[build] sha256 changed but --release not set; leaving version.json uncommitted.")
-    else:
-        print("[build] WARNING: no installer produced; hashing inner exe as fallback.")
-        print("[build]   Auto-updater integrity verification will be inaccurate until")
-        print("[build]   you install Inno Setup and rebuild.")
-        write_sha256(exe)
 
     if not args.no_zip:
         try:
@@ -448,7 +481,7 @@ def main() -> int:
     # doesn't choke on box-drawing characters during printing.
     print(f"""
 [build] --- Release checklist ---------------------------------------
-  1. git push origin master      (version.json sha256 auto-committed above)
+  1. git push origin master      (with --release: version.json sha256 is committed)
   2. git tag v{version} && git push origin v{version}
   3. Create GitHub Release v{version} and upload:
        installer_output/Bytehound_Setup_{version}.exe

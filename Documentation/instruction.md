@@ -105,16 +105,17 @@ directories. Branding files themselves are tracked.
 
 ## 4. Tech Stack
 
-Pinned in [requirements.txt](../requirements.txt):
+Allowed ranges in [requirements.txt](../requirements.txt); the exact versions a release is
+built with are in [requirements-release.txt](../requirements-release.txt):
 
 | Dependency        | Version    | Purpose                              |
 |-------------------|------------|--------------------------------------|
-| Python            | 3.10+      | Runtime                              |
+| Python            | 3.10, 3.11 | Runtime                              |
 | PySide6           | 6.6 – <7   | Qt GUI (use PySide6 *only*)          |
 | pyserial          | ≥ 3.5      | Serial port I/O                      |
 | pyqtgraph         | ≥ 0.13     | Live plot + analysis-suite plots     |
 | pandas + openpyxl | ≥ 2.1, 3.1 | Excel config read/write              |
-| pyqt-darktheme    | ≥ 1.3      | Light/dark theme                     |
+| pyqtdarktheme     | ≥ 2.1      | Light/dark theme                     |
 | pytest            | ≥ 8.0      | Tests                                |
 | numpy             | (transitive) | Plot data                          |
 
@@ -728,7 +729,7 @@ port combo.
 
 To prevent hardware bus collisions on half-duplex UART configurations, the main window monitors incoming packets when the auto-fetch polling scheduler is disabled. 
 
-- **Trigger**: If a valid framed packet arrives while `polling_action` is unchecked, `_unsolicited_detected` is flagged `True` in [TelemetryPipelineMixin._handle_packet](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/telemetry_pipeline.py#L138).
+- **Trigger**: If a valid framed packet arrives while `polling_action` is unchecked, `_unsolicited_detected` is flagged `True` in [TelemetryPipelineMixin._handle_packet](../app/ui/telemetry_pipeline.py#L138).
 - **Warning**: When the user subsequently requests to enable Auto-Fetch, the app detects this flag and prompts a `QMessageBox.warning` warning:
   > **Potential Collision Warning**
   > The connected device is already streaming data automatically (unsolicited). Enabling Auto-Fetch (polling) may cause transmission collisions and corrupt the data. Do you want to enable Auto-Fetch anyway?
@@ -891,11 +892,11 @@ This section documents the performance optimizations, failure recovery, and real
 For rugged laboratory or field use where physical USB cables can be bumped, the app supports transparent port reopening:
 - **Trigger**: When `serial_worker` raises `connection_lost` (e.g., OS detects device unplugged), the app tears down the session status (without clearing live graphs or table values) and schedules reconnect.
 - **Backoff Interval**: Retry events occur on a timer sequence starting at 1.0 s, doubling every failed attempt up to a maximum interval of 16.0 s (e.g., 1s, 2s, 4s, 8s, 16s).
-- **Manual Control**: Toggling the connection button or disabling the "Auto-reconnect on disconnect" option in [ConnectionDialog](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/dialogs.py) clears the timer and aborts the backoff schedule. Auto-reconnect re-establishes the port only; logging and active fetching are left stopped to prevent incomplete file writes or unexpected command streams.
+- **Manual Control**: Toggling the connection button or disabling the "Auto-reconnect on disconnect" option in [ConnectionDialog](../app/ui/dialogs.py) clears the timer and aborts the backoff schedule. Auto-reconnect re-establishes the port only; logging and active fetching are left stopped to prevent incomplete file writes or unexpected command streams.
 
 ### 13.2 Live Plot Memory Budget (`TimeSeriesBuffer`)
 
-To prevent memory bloat and UI lag on multi-hour high-speed telemetry runs, the Live Plot utilizes `TimeSeriesBuffer` (defined in [plot_panel.py](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/plot_panel.py)) instead of standard unbounded buffers:
+To prevent memory bloat and UI lag on multi-hour high-speed telemetry runs, the Live Plot utilizes `TimeSeriesBuffer` (defined in [plot_panel.py](../app/ui/plot_panel.py)) instead of standard unbounded buffers:
 - **Contiguous Layout**: Each signal keeps one float64 `x`/`y` array pair that grows on demand (x1.5). Nothing is allocated until a signal has data, and reads are zero-copy views; data a view covers is never overwritten (growth and trimming move to a new array).
 - **Shared Memory Budget**: *Plot Settings → Plot history memory* (`plot/history_budget_mb`, default 512 MB) is split across all signals. Each buffer is capped at `budget / (signals × 18 bytes)` samples; adding a signal rebalances every cap. Past its cap a buffer drops its oldest samples in batches of `cap/8`.
 - **Render Optimization**: Instead of fetching the entire history, the plot panel requests only visible data using `arrays_since(t_min)`. Along with setting `setClipToView(True)` and `setDownsampling(auto=True, method='peak')`, this guarantees that plotting paint cost remains proportional to the visible width, not total session length.
@@ -1298,12 +1299,12 @@ All panels persist their dock area and visibility via `QMainWindow.saveState`.
 
 ## 15. Analysis Suite
 
-A separate non-modal `QMainWindow` (implemented in [analysis_suite.py](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/analysis_suite.py)) launched from *Tools → Analysis Suite*.
+A separate non-modal `QMainWindow` (implemented in [analysis_suite.py](../app/ui/analysis_suite.py)) launched from *Tools → Analysis Suite*.
 
 ### 15.1 Ingestion & Multitasking
 - **Background Loader**: File loading runs in `LogLoaderThread` so GUI events (panning, rendering) never hitch.
 - **Log Ingestion**: Automatically reads files from local directories (`~/Documents/Bytehound/Logs/` and `~/Documents/Bytehound/Analysis/` are auto-created).
-- **Import Schema Mapper**: Uses [SchemaMapperDialog](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/dialogs.py) to override sheet names, elapsed-time column headers, and scale factors. The mapper matches and scales raw timestamps into standard elapsed seconds on load.
+- **Import Schema Mapper**: Uses [SchemaMapperDialog](../app/ui/dialogs.py) to override sheet names, elapsed-time column headers, and scale factors. The mapper matches and scales raw timestamps into standard elapsed seconds on load.
 
 ### 15.2 Advanced Visualization & Subplot Layouts
 - **Dynamic Stacked Layout**: Central plotting uses a custom grid with vertical splitters. The user can toggle subplots, mix multiple parameters in the same subplot, or reorder, split, merge, and delete subplots from the sidebar.
@@ -1318,7 +1319,7 @@ A separate non-modal `QMainWindow` (implemented in [analysis_suite.py](file:///c
 - **Custom Math Channels**: Allows developers to add virtual parameters defined by expressions, calculated vectorially using numpy. Supports derivative/gradient (`diff([Param])`, `deriv([Param])`) and trapezoidal integration (`integral([Param])`, `cumsum([Param])`). Channels are persisted globally in QSettings.
 
 ### 15.4 Scatter Plotting (X-Y Plotter)
-- **Scatter Mode**: [XYPlotWindow](file:///c:/Users/Shreyas/Documents/Python/Bytehound/app/ui/xy_plot.py) displays one parameter directly against another to identify cross-signal correlations.
+- **Scatter Mode**: [XYPlotWindow](../app/ui/xy_plot.py) displays one parameter directly against another to identify cross-signal correlations.
 - **Linear Regression Overlay**: Fits and renders a linear regression line, displaying the computed R-squared ($R^2$) coefficient.
 - **Theme-Awareness**: Scatter plotter adjusts symbols (circle, square, triangle, etc.), point sizes, grid alphas, and palette styles to match the active light/dark/system theme.
 
@@ -1356,30 +1357,32 @@ every check.
 ### Flow
 
 1. *Help → Check for Updates* spawns `UpdateChecker(QThread)`.
-2. Checker fetches the remote `manifest_url`, compares numeric `version`
-   tuples (`[int, ...]`), emits
+2. Checker fetches the remote `manifest_url`, compares versions with
+   `packaging.version`, emits
    `update_available(version, installer_url, release_notes, sha256)` or
    `up_to_date()`.
 3. UI confirms with the user, spawns
    `UpdateDownloader(url, dest_path, expected_sha256)` — streams 8 KB chunks
-   to `%TEMP%/Bytehound_Update.exe` while updating a running
+   to a new private folder under `%TEMP%` while updating a running
    `hashlib.sha256()`.
 4. After the download completes, the hex digest is compared against
    `expected_sha256` (case-insensitive). On mismatch the partial file is
    deleted and `error` is emitted with both expected and actual digests.
    If the remote manifest has **no** `sha256` field at all the downloader
    refuses to install rather than launching an unverified binary.
-5. On a passing checksum, `launch_installer(path)` spawns the installer with
-   `/SILENT` and `sys.exit(0)`s the app.
+5. On a passing checksum and "Install now", the main window closes first (the
+   user can refuse if a recording is running). Then `launch_installer(path)`
+   checks the file again and starts it with `/SILENT /RELAUNCH=1` and
+   `/ALLUSERS` or `/CURRENTUSER`, matching the existing installation. The
+   installer starts the new version when it is done.
 
 ### `sha256` field
 
-`build.py` runs Inno Setup *before* `write_sha256()`, then hashes the
-produced installer at `installer_output/Bytehound_Setup_<version>.exe`
-and writes the hex digest into the in-tree `version.json`. The published
-manifest (the one `manifest_url` points at) must carry the same digest —
-both `build.py` and the manifest must be updated together for an auto-update
-release.
+The published manifest (the one `manifest_url` points at) must carry the
+digest of the published installer. The Release workflow writes it into the
+`version.json` attached to the draft release, after signing. When releasing by
+hand, `build.py --release` writes it into the in-tree `version.json`. Other
+builds never touch it.
 
 Network errors are surfaced to the user; the app never crashes on a failed
 update check.
@@ -1476,18 +1479,17 @@ Convenience wrapper. Steps, in order:
 
 1. Wipe `build/` and `dist/` (unless `--no-clean`).
 2. Run `pyinstaller --noconfirm Bytehound.spec`.
-3. Copy `branding/*.ico` and `branding/*.png` to `dist/Bytehound/`.
+3. Copy `branding/*.ico` and `branding/*.png` to `dist/Bytehound/`, and write
+   `LICENSE.txt`, `licenses/` and `THIRD_PARTY_NOTICES.txt` there.
 4. Run **Inno Setup** (`ISCC.exe installer.iss`) to produce
    `installer_output/Bytehound_Setup_<version>.exe`. Skipped with a
-   warning if `ISCC.exe` is not on PATH.
-5. Compute SHA-256 of the produced installer and write it to
-   `version.json`'s `sha256` field. Step 4 must run before step 5 because
-   the digest is taken from the Inno Setup output, not from the inner
-   `Bytehound.exe`.
+   warning if Inno Setup is not installed; the build fails if it fails.
+5. With `--release` only: write the installer's SHA-256 to `version.json`
+   and commit it. Without an installer this is an error.
 6. Zip the dist folder to `dist/Bytehound_<version>.zip` (unless
    `--no-zip`). Version is read from [version.json](../version.json).
 
-Flags: `--no-clean`, `--no-zip`. Output:
+Flags: `--no-clean`, `--no-zip`, `--no-installer`, `--release`. Output:
 `dist/Bytehound/Bytehound.exe` and
 `installer_output/Bytehound_Setup_<version>.exe`.
 
@@ -1697,7 +1699,8 @@ The build is "done" when:
 9. **Frozen build:** `python build.py` produces
    `dist/Bytehound/Bytehound.exe` that launches and works
    identically to the dev run, with no PyQt5/6/PySide2 in the bundle.
-10. **Tests:** `pytest -q` is green on Windows + Python 3.10.
+10. **Tests:** `pytest -q` is green on Windows + Python 3.11
+   (`pip install -r requirements-release.txt`).
 
 ## Single-Cell Cycler Packaging Addendum
 

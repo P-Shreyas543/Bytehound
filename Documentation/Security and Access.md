@@ -74,9 +74,9 @@ The configuration spreadsheets loaded at runtime are potential vectors for inval
 
 ### 4.2 Auto-Updater Integrity Check
 To prevent unauthorized code execution during updates, the update system verifies installer binaries:
-* **Cryptographic Verification**: During update checks, Bytehound fetches the developer-signed `version.json` file from a secure remote URL. It extracts the `sha256` hash of the target update executable.
+* **Checksum from the Manifest**: During update checks, Bytehound fetches `version.json` from a fixed HTTPS address. The file is not signed: whoever controls that web host controls updates. It extracts the `sha256` hash of the target update executable.
 * **Post-Download Checksum**: When download completes, the updater calculates the SHA-256 hash of the local file and compares it case-insensitively with the expected manifest hash.
-* **Download Abort**: If the hashes do not match, or if the update manifest lacks a `sha256` signature, the updater deletes the downloaded file and halts installation.
+* **Download Abort**: If the hashes do not match, or if the update manifest lacks a `sha256` value, the updater deletes the downloaded file and halts installation.
 
 ## Single-Cell Cycler Operational Security Note
 

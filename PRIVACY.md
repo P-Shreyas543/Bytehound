@@ -26,7 +26,7 @@ Bytehound contacts external or networked endpoints **only** when explicitly init
 
 ### Third-Party Components
 
-Bytehound bundles open-source Python libraries (including PySide6/Qt, PyQtGraph, NumPy, Pandas, openpyxl, pyserial, cantools, and PyQtDarkTheme) solely for local UI rendering, protocol decoding, serial/socket I/O, and file export. None of these components are configured to transmit telemetry.
+Bytehound bundles open-source Python libraries (including PySide6/Qt, PyQtGraph, NumPy, Pandas, openpyxl, pyserial, QtAwesome, and PyQtDarkTheme) solely for local UI rendering, protocol decoding, serial/socket I/O, and file export. None of these components are configured to transmit telemetry.
 
 ---
 
