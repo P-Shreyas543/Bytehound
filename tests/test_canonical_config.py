@@ -9,14 +9,14 @@ import pytest
 
 from app.decoder import canonical
 from app.decoder.config_loader import ConfigError, load_config, read_source_tables
-from tools.make_decode_golden import GOLDEN, corpus, decode_snapshot
+from tools.make_decode_golden import corpus, decode_snapshot, golden_path
 
 CORPUS = corpus()
 IDS = [c for c, _ in CORPUS]
 
 
 def _golden(cid):
-    return json.loads((GOLDEN / f"{cid}.json").read_text(encoding="utf-8"))["frames"]
+    return json.loads(golden_path(cid).read_text(encoding="utf-8"))["frames"]
 
 
 def _snap(config):

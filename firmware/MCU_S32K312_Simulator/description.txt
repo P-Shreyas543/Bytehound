@@ -4,7 +4,9 @@ The purpose of this example is to highlight the usage of FreeMASTER Driver imple
 
 Build Prerequisites
 =======================
-Test project (all source files are included)
+Test project. One file is not included: include/S32K312.h (the register
+definitions) is NXP's and may not be redistributed. Copy it from your own
+S32 Design Studio / S32K3 installation into include/ before building.
 
 Run Prerequisites
 =======================

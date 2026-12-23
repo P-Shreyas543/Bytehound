@@ -2,7 +2,9 @@
 
 Every configuration in the repository (and the local, git-ignored
 ``configs/`` folder when present) is decoded with deterministic payloads
-and the results are written to ``tests/fixtures/decode_golden/``.
+and the results are written to ``tests/fixtures/decode_golden/``; a new
+recording of a local configuration goes to ``configs/decode_golden/``
+instead, because it describes a customer's device and must stay out of git.
 ``tests/test_config_corpus.py`` decodes the same payloads with the current
 code and requires identical results, so a change to the configuration
 loader, the canonical JSON path or the decoder cannot silently change a
@@ -31,6 +33,15 @@ TRACKED = [ROOT / "app" / "resources" / "config_template", ROOT / "tests" / "fix
 
 def _cid(path: Path, base: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", path.relative_to(base).as_posix()).strip("_")
+
+
+def golden_path(cid: str) -> Path:
+    """Where the recording of a configuration is kept. Only the tracked
+    configurations, and recordings already in git, use the tracked folder."""
+    tracked = GOLDEN / f"{cid}.json"
+    if cid in tracked_ids() or tracked.is_file():
+        return tracked
+    return CONFIGS / "decode_golden" / f"{cid}.json"
 
 
 def tracked_ids() -> set:
@@ -86,10 +97,11 @@ def decode_snapshot(config) -> dict:
 
 def main() -> int:
     from app.decoder.config_loader import load_config
-    GOLDEN.mkdir(parents=True, exist_ok=True)
     for cid, path in corpus():
         snap = {"config": path.relative_to(ROOT).as_posix(), "frames": decode_snapshot(load_config(path))}
-        (GOLDEN / f"{cid}.json").write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        target = golden_path(cid)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         print(f"{cid}: {sum(len(v) for v in snap['frames'].values())} frame decodes")
     return 0
 

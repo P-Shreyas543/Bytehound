@@ -61,7 +61,7 @@ built-in template (`app/resources/config_template`) and the test fixtures
 | `app/` | Application source (`decoder/`, `protocol/`, `serial_io/`, `serial_logging/`, `ui/`, `resources/`) |
 | `tests/` | Automated test suite (`pytest`) and fixtures |
 | `tools/` | Developer tools: HIL rigs (`hil/`), hardware smoke scripts (`smoke/`), probes, generators |
-| `firmware/` | Device simulators: NUCLEO-G474RE, Arduino (`MCU_BMS_Simulator`, `MCU_BMS_SLIP`), S32K312 |
+| `firmware/` | Device simulators: NUCLEO-G474RE, Arduino (`MCU_BMS_Simulator`, `MCU_BMS_SLIP`), S32K312 (needs NXP's `S32K312.h`, see its `description.txt`) |
 | `Documentation/` | Specs, design notes, tracker (`Plane.md`), schema reference (`instruction.md`), validation plans |
 | `scripts/` | Lint and performance helper scripts |
 | `branding/` | Logos and icons |
